@@ -18,6 +18,21 @@ const GUEST_AUTH_FALLBACK = {
   openProfile: null
 };
 
+function getOfflineAuthFallback() {
+  try {
+    const raw = localStorage.getItem('last_signed_in_profile');
+    const cachedUser = raw ? JSON.parse(raw) : null;
+    if (cachedUser && cachedUser.id) {
+      return {
+        ...GUEST_AUTH_FALLBACK,
+        isSignedIn: true,
+        user: cachedUser
+      };
+    }
+  } catch (e) { }
+  return GUEST_AUTH_FALLBACK;
+}
+
 class AppErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -31,16 +46,19 @@ class AppErrorBoundary extends React.Component {
   }
   render() {
     if (this.state.error) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return <App clerkConfigured={false} clerkAuth={getOfflineAuthFallback()} />;
+      }
       return (
-        <div style={{ padding: '32px', maxWidth: '520px', margin: '40px auto', fontFamily: 'sans-serif', color: '#f5f3fa' }}>
+        <div style={{ padding: '32px', maxWidth: '520px', margin: '40px auto', fontFamily: 'sans-serif', color: '#1C1917' }}>
           <h2 style={{ marginBottom: '10px' }}>Something went wrong</h2>
-          <p style={{ color: '#8f8a9d', marginBottom: '16px', fontSize: '14px' }}>
+          <p style={{ color: '#57514A', marginBottom: '16px', fontSize: '14px' }}>
             {this.state.error?.message || 'Unexpected application error'}
           </p>
           <button
             type="button"
             onClick={() => window.location.reload()}
-            style={{ padding: '10px 18px', borderRadius: '999px', background: '#c8e04b', color: '#1d2706', fontWeight: 700, border: 0, cursor: 'pointer' }}
+            style={{ padding: '10px 18px', borderRadius: '999px', background: '#FF8FC7', color: '#1C1917', fontWeight: 700, border: 0, cursor: 'pointer' }}
           >
             Reload page
           </button>

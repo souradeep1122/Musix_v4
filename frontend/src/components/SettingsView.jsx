@@ -49,7 +49,8 @@ export default function SettingsView({
   onOpenProfile,
   onSignOut,
   onSyncNow,
-  onDeleteAccount
+  onDeleteAccount,
+  onOpenTour
 }) {
   const isLight = theme === 'light';
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
@@ -83,7 +84,7 @@ export default function SettingsView({
               </div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <b style={{ display: 'block', fontFamily: 'var(--font-display)', fontSize: '1.375rem', fontWeight: 700, lineHeight: 1.2 }}>
-                  {user.fullName}
+                  {user.fullName ? user.fullName.trim().split(/\s+/)[0] : 'Listener'}
                 </b>
                 <span style={{ fontSize: '0.875rem', color: 'var(--color-text-secondary)', wordBreak: 'break-all' }}>
                   {user.email}
@@ -179,8 +180,22 @@ export default function SettingsView({
           className="set"
           onClick={onInstallApp}
         >
+          <img
+            src="/icon.png"
+            alt=""
+            style={{
+              width: '38px',
+              height: '38px',
+              borderRadius: '10px',
+              objectFit: 'contain',
+              background: '#FCFAF6',
+              border: '1px solid var(--color-border-strong)',
+              padding: '2px',
+              flexShrink: 0
+            }}
+          />
           <div>
-            <b>{isInstalled ? 'App installed' : 'Install Music Player app'}</b>
+            <b>{isInstalled ? 'App installed' : 'Install notspotify app'}</b>
             <span>
               {canInstall
                 ? 'Install on your phone or computer for instant offline access.'
@@ -394,20 +409,18 @@ export default function SettingsView({
         <Icon name="moon" />
       </button>
 
-      {/* Upload Shortcut (signed-in users only) */}
-      {isSignedIn && (
-        <button
-          type="button"
-          className="set"
-          onClick={onOpenUpload}
-        >
-          <div>
-            <b>Upload music</b>
-            <span>Upload tracks with category &amp; album artwork.</span>
-          </div>
-          <Icon name="up" />
-        </button>
-      )}
+      {/* Upload Shortcut (prompts sign-in for guests) */}
+      <button
+        type="button"
+        className="set"
+        onClick={onOpenUpload}
+      >
+        <div>
+          <b>Upload music</b>
+          <span>Upload tracks with category &amp; album artwork.</span>
+        </div>
+        <Icon name="up" />
+      </button>
 
       <span className="eyebrow" style={{ display: 'block', margin: 'var(--space-lg) 0 10px' }}>Storage</span>
       {/* Clear Offline Downloads */}
@@ -440,6 +453,21 @@ export default function SettingsView({
         </div>
         <Icon name="trash" />
       </button>
+
+      {/* Replay Website Tour */}
+      {onOpenTour && (
+        <button
+          type="button"
+          className="set"
+          onClick={onOpenTour}
+        >
+          <div>
+            <b>Website tour</b>
+            <span>Step-by-step walkthrough of Home, Search, Library, and Settings.</span>
+          </div>
+          <span aria-hidden="true" style={{ fontSize: '1.125rem' }}>🧭</span>
+        </button>
+      )}
 
       <p className="empty">
         Songs are fetched directly from MongoDB Atlas and streamed via Cloudinary.

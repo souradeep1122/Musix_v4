@@ -34,11 +34,11 @@ export default function Header({
         type="button"
         className="dash-brand"
         onClick={() => onNavigate('home')}
-        aria-label="Music Player Home"
+        aria-label="notspotify Home"
       >
         <img src="/icon.png" alt="" className="dash-brand-icon" />
         <span>
-          Music Player<span className="dash-brand-dot">.</span>
+          notspotify<span className="dash-brand-dot">.</span>
         </span>
       </button>
 
@@ -78,27 +78,25 @@ export default function Header({
         {canInstall && (
           <button
             type="button"
-            className="dash-icon-btn"
+            className="dash-icon-btn dash-install-btn"
             onClick={onInstallApp}
             aria-label="Install app"
-            title="Install Music Player app"
+            title="Install notspotify app"
           >
             <Icon name="dl" size={16} />
           </button>
         )}
 
-        {isSignedIn && (
-          <button
-            type="button"
-            className="btn btn-accent dash-upload-btn"
-            style={{ padding: '0 14px', fontSize: '0.8125rem' }}
-            onClick={onOpenUpload}
-            aria-label="Upload music"
-          >
-            <Icon name="up" size={16} />
-            <span className="dash-upload-label">Upload</span>
-          </button>
-        )}
+        <button
+          type="button"
+          className="btn btn-accent dash-upload-btn"
+          style={{ padding: '0 14px', fontSize: '0.8125rem' }}
+          onClick={onOpenUpload}
+          aria-label="Upload music"
+        >
+          <Icon name="up" size={16} />
+          <span className="dash-upload-label">Upload</span>
+        </button>
 
         {isSignedIn ? (
           <button

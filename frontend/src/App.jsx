@@ -16,6 +16,7 @@ import TrackOptionsSheet from './components/TrackOptionsSheet';
 import SleepTimerSheet from './components/SleepTimerSheet';
 import EqualizerSheet from './components/EqualizerSheet';
 import PlaybackSpeedSheet from './components/PlaybackSpeedSheet';
+import OnboardingTour from './components/OnboardingTour';
 import Toast from './components/Toast';
 import Icon from './components/Icon';
 import CoverImage from './components/CoverImage';
@@ -46,14 +47,31 @@ const DEFAULT_CLERK_AUTH = {
 export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK_AUTH }) {
   const {
     isLoaded: authLoaded,
-    isSignedIn,
-    user: clerkUser,
+    isSignedIn: rawIsSignedIn,
+    user: rawClerkUser,
     getToken,
     signOut: clerkSignOut,
     openSignIn,
     openSignUp,
     openProfile
   } = clerkAuth;
+
+  // Preserve cached signed-in identity when offline so Clerk network failure never logs user out
+  const [cachedOfflineProfile, setCachedOfflineProfile] = useState(() => {
+    try {
+      const raw = localStorage.getItem('last_signed_in_profile');
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  });
+  const wasClerkSignedInRef = useRef(false);
+
+  const isOfflineSessionFallback =
+    (typeof navigator !== 'undefined' && !navigator.onLine && !rawIsSignedIn && Boolean(cachedOfflineProfile?.id)) ||
+    (!authLoaded && !rawIsSignedIn && Boolean(cachedOfflineProfile?.id));
+  const isSignedIn = rawIsSignedIn || isOfflineSessionFallback;
+  const clerkUser = rawClerkUser || (isOfflineSessionFallback ? cachedOfflineProfile : null);
   // Navigation & View State
   const [activeView, setActiveView] = useState('home');
   const [activeCategory, setActiveCategory] = useState('All');
@@ -128,6 +146,8 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
   const [isUploading, setIsUploading] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
   const [isDragOver, setIsDragOver] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
 
   // Sleep Timer State
   const [sleepTimerMode, setSleepTimerMode] = useState('off'); // 'off' | 'minutes' | 'end_of_song'
@@ -280,6 +300,10 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         return false;
       }
       if (!isSignedIn) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          showToast('You are offline — connect to the internet to sign in');
+          return false;
+        }
         if (typeof resumeFn === 'function') {
           pendingAuthActionRef.current = resumeFn;
         }
@@ -292,20 +316,25 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     [clerkConfigured, isSignedIn, openSignIn, showToast]
   );
 
-  // Get a valid Clerk session token; if expired, keep music playing and prompt re-auth
+  // Get a valid Clerk session token; if offline, skip silently without logging user out
   const getValidToken = useCallback(async () => {
     if (!isSignedIn || !getToken) return null;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
     try {
       const token = await getToken();
       if (!token) {
-        showToast('Your session expired. Please sign in again to save or sync.');
-        if (openSignIn) openSignIn();
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+          showToast('Your session expired. Please sign in again to save or sync.');
+          if (openSignIn) openSignIn();
+        }
         return null;
       }
       return token;
     } catch (err) {
-      showToast('Your session expired. Please sign in again to save or sync.');
-      if (openSignIn) openSignIn();
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        showToast('Your session expired. Please sign in again to save or sync.');
+        if (openSignIn) openSignIn();
+      }
       return null;
     }
   }, [isSignedIn, getToken, openSignIn, showToast]);
@@ -463,12 +492,25 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       const keys = await kv.keys();
       const savedPrefix = `u_${uid}:saved:`;
       const newSaved = new Set();
+      const extraMetas = [];
       for (const k of keys) {
         if (typeof k === 'string' && k.startsWith(savedPrefix)) {
-          newSaved.add(k.slice(savedPrefix.length));
+          const sid = k.slice(savedPrefix.length);
+          newSaved.add(sid);
+          const rec = await kv.get(k).catch(() => null);
+          if (rec && rec.meta) {
+            extraMetas.push(rec.meta);
+          }
         }
       }
-      setSavedIds(newSaved);
+      setSavedIds((prev) => new Set([...prev, ...newSaved]));
+      if (extraMetas.length > 0) {
+        setTracks((prev) => {
+          const existingIds = new Set(prev.map((t) => t.id));
+          const missing = extraMetas.filter((m) => m && m.id && !existingIds.has(m.id));
+          return missing.length > 0 ? [...prev, ...missing] : prev;
+        });
+      }
     } catch (e) {
       console.warn('User local cache restore warning:', e);
     }
@@ -561,6 +603,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
   const syncWithCloud = useCallback(
     async (overrides = {}) => {
       if (!isSignedIn || !isOnline || !clerkUser?.id) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       const token = await getValidToken();
       if (!token) return;
 
@@ -636,17 +679,35 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     playlistsRef.current = playlists;
   }, [likedIds, playlists]);
 
-  // Handle Clerk Sign-In, Sign-Out (including multi-tab sign-out), and Guest Merge Offer
+  // Handle Clerk Sign-In, Sign-Out (only when genuinely online & Clerk loaded), and Guest Merge Offer
   useEffect(() => {
+    // If offline at startup and Clerk hasn't loaded yet, restore cached user's offline songs immediately
+    if (!isOnline && isOfflineSessionFallback && cachedOfflineProfile?.id) {
+      if (cloudInitializedForUserRef.current !== cachedOfflineProfile.id) {
+        cloudInitializedForUserRef.current = cachedOfflineProfile.id;
+        restoreUserLocalCache(cachedOfflineProfile.id);
+      }
+      return;
+    }
+
     if (!authLoaded) return;
 
-    // Detect sign-out (in this tab or another tab)
-    if (prevSignedInRef.current && !isSignedIn) {
+    // Detect sign-out ONLY when online and Clerk previously had an active session
+    if (isOnline && wasClerkSignedInRef.current && !rawIsSignedIn) {
       cloudInitializedForUserRef.current = null;
+      wasClerkSignedInRef.current = false;
+      setCachedOfflineProfile(null);
+      try {
+        localStorage.removeItem('last_signed_in_uid');
+        localStorage.removeItem('last_signed_in_profile');
+      } catch (e) { }
       clearPersonalLocalData(null);
       showToast('Signed out — personal data cleared');
     }
-    prevSignedInRef.current = isSignedIn;
+    if (isOnline && rawIsSignedIn) {
+      wasClerkSignedInRef.current = true;
+    }
+    prevSignedInRef.current = rawIsSignedIn;
 
     if (!isSignedIn || !clerkUser?.id) return;
 
@@ -657,8 +718,25 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       setTimeout(() => fn(), 100);
     }
 
+    if (rawIsSignedIn && rawClerkUser?.id) {
+      setCachedOfflineProfile(rawClerkUser);
+      try {
+        localStorage.setItem('last_signed_in_uid', rawClerkUser.id);
+        localStorage.setItem('last_signed_in_profile', JSON.stringify(rawClerkUser));
+      } catch (e) { }
+    }
+
     if (cloudInitializedForUserRef.current === clerkUser.id) return;
     cloudInitializedForUserRef.current = clerkUser.id;
+    try {
+      localStorage.setItem('last_signed_in_uid', clerkUser.id);
+      localStorage.setItem('last_signed_in_profile', JSON.stringify(clerkUser));
+      const tourKey = `notspotify_tour_seen_${clerkUser.id}`;
+      if (!localStorage.getItem(tourKey)) {
+        setTourStep(0);
+        setTourOpen(true);
+      }
+    } catch (e) { }
 
     (async () => {
       const guestLikes = [...likedIdsRef.current];
@@ -767,7 +845,13 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
   const handleSignOut = useCallback(async () => {
     try {
       cloudInitializedForUserRef.current = null;
+      wasClerkSignedInRef.current = false;
       prevSignedInRef.current = false;
+      setCachedOfflineProfile(null);
+      try {
+        localStorage.removeItem('last_signed_in_uid');
+        localStorage.removeItem('last_signed_in_profile');
+      } catch (e) { }
       await clearPersonalLocalData();
       await clerkSignOut();
       showToast('Signed out — personal data cleared');
@@ -838,6 +922,11 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (AudioCtx) {
         const ctx = new AudioCtx();
+        ctx.onstatechange = () => {
+          if (isPlayingRef.current && (ctx.state === 'suspended' || ctx.state === 'interrupted')) {
+            ctx.resume().catch(() => { });
+          }
+        };
         const gain = ctx.createGain();
         gain.gain.value = isMuted ? 0 : volume;
         gain.connect(ctx.destination);
@@ -864,6 +953,9 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         audioContextRef.current = ctx;
         gainNodeRef.current = gain;
       }
+    }
+    if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+      audioContextRef.current.resume().catch(() => { });
     }
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       audioContextRef.current.resume();
@@ -1114,10 +1206,25 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         });
       }
 
+      let activeUid = clerkUser?.id || null;
+      if (!activeUid) {
+        try {
+          activeUid = localStorage.getItem('last_signed_in_uid');
+        } catch (e) { }
+      }
+      const scopedSavedPrefix = activeUid ? `u_${activeUid}:saved:` : null;
+
       const newSaved = new Set();
       for (const k of keys) {
-        if (typeof k === 'string' && k.startsWith('saved:')) {
-          const sid = k.slice(6);
+        if (typeof k !== 'string') continue;
+        let sid = null;
+        if (k.startsWith('saved:')) {
+          sid = k.slice(6);
+        } else if (scopedSavedPrefix && k.startsWith(scopedSavedPrefix)) {
+          sid = k.slice(scopedSavedPrefix.length);
+        }
+
+        if (sid) {
           newSaved.add(sid);
           if (!loaded.some((x) => x.id === sid)) {
             const savedRec = await kv.get(k);
@@ -1125,7 +1232,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
               loaded.push(savedRec.meta);
             }
           }
-        } else if (typeof k === 'string' && k.startsWith('up:')) {
+        } else if (k.startsWith('up:')) {
           const upRecord = await kv.get(k);
           if (upRecord && upRecord.meta) {
             if (!loaded.some((x) => x.id === upRecord.meta.id)) {
@@ -1134,7 +1241,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
           }
         }
       }
-      setSavedIds(newSaved);
+      setSavedIds((prev) => new Set([...prev, ...newSaved]));
     } catch (dbErr) {
       console.warn('IndexedDB restore error:', dbErr);
     }
@@ -1211,7 +1318,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     const handleAppInstalled = () => {
       setInstallPromptEvent(null);
       setIsAppInstalled(true);
-      showToast('Music Player installed!');
+      showToast('notspotify installed!');
     };
 
     window.addEventListener('online', handleOnline);
@@ -1255,7 +1362,14 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
           if (!r) throw new Error('Local file not found');
           arrayBuf = r.data.slice(0);
         } else {
-          const s = (await kv.get(scopedKey('saved:' + track.id))) || (await kv.get('saved:' + track.id));
+          let fallbackUid = null;
+          try {
+            fallbackUid = clerkUser?.id || localStorage.getItem('last_signed_in_uid');
+          } catch (e) { }
+          const s =
+            (await kv.get(scopedKey('saved:' + track.id))) ||
+            (fallbackUid ? await kv.get(`u_${fallbackUid}:saved:${track.id}`) : null) ||
+            (await kv.get('saved:' + track.id));
           if (s && Array.isArray(s.channels) && s.channels.length > 0 && s.length && s.sampleRate) {
             const reconstructed = ctx.createBuffer(s.channels.length, s.length, s.sampleRate);
             for (let ch = 0; ch < s.channels.length; ch++) {
@@ -1309,9 +1423,9 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     [isSignedIn, isOnline, scopedKey, markPendingSync, syncWithCloud]
   );
 
-  // Save last played song & position (requires sign-in)
+  // Save last played song & position (saves locally every tick; cloud sync only on pause/seek/track change)
   const saveLastPlayback = useCallback(
-    (trackId, position, dur) => {
+    (trackId, position, dur, shouldMarkSync = false) => {
       if (!trackId || !isSignedIn) return;
       const payload = {
         trackId,
@@ -1323,7 +1437,9 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       try {
         localStorage.setItem(scopedKey('last_playback'), JSON.stringify(payload));
       } catch (e) { }
-      markPendingSync();
+      if (shouldMarkSync) {
+        markPendingSync();
+      }
     },
     [isSignedIn, scopedKey, markPendingSync]
   );
@@ -1405,25 +1521,132 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         bufferSourceRef.current = null;
       }
 
-      // Stop HTML5 Audio if playing
+      // Stop HTML5 Audio if playing (and clear src if switching to an offline buffer)
+      const isOfflineTrack = target.kind === 'up' || savedIds.has(id) || Boolean(audioBufferCache[id]);
       if (streamAudioRef.current) {
         streamAudioRef.current.pause();
         streamAudioRef.current.currentTime = 0;
+        if (isOfflineTrack) {
+          streamAudioRef.current.removeAttribute('src');
+          streamAudioRef.current.load();
+        }
       }
-
-      // Check offline or pre-decoded cached Web Audio buffer (enables true 0ms gapless playback)
-      const isOfflineTrack = target.kind === 'up' || savedIds.has(id) || Boolean(audioBufferCache[id]);
 
       if (isOfflineTrack) {
         try {
+          let fallbackUid = null;
+          try {
+            fallbackUid = clerkUser?.id || localStorage.getItem('last_signed_in_uid');
+          } catch (e) { }
+          const offlineRec =
+            target.kind === 'up'
+              ? await kv.get('up:' + target.id)
+              : (await kv.get(scopedKey('saved:' + target.id))) ||
+              (fallbackUid ? await kv.get(`u_${fallbackUid}:saved:${target.id}`) : null) ||
+              (await kv.get('saved:' + target.id));
+
+          // Fast path: play compressed ArrayBuffer OR legacy PCM via native <audio> Blob URL
+          if (offlineRec && (offlineRec.data || (Array.isArray(offlineRec.channels) && offlineRec.channels.length > 0 && offlineRec.length && offlineRec.sampleRate))) {
+            try {
+              const prevSrc = streamAudioRef.current?.src;
+              if (prevSrc && prevSrc.startsWith('blob:')) {
+                try { URL.revokeObjectURL(prevSrc); } catch (e) { }
+              }
+
+              let blob;
+              if (offlineRec.data) {
+                blob = new Blob([offlineRec.data]);
+              } else {
+                // Convert legacy Float32 PCM channels to a standard 16-bit WAV Blob for reliable native <audio> playback
+                const numCh = offlineRec.channels.length;
+                const numFrames = offlineRec.length;
+                const sr = offlineRec.sampleRate;
+                const wavBuf = new ArrayBuffer(44 + numFrames * numCh * 2);
+                const view = new DataView(wavBuf);
+                const writeStr = (off, str) => {
+                  for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+                };
+                writeStr(0, 'RIFF');
+                view.setUint32(4, 36 + numFrames * numCh * 2, true);
+                writeStr(8, 'WAVE');
+                writeStr(12, 'fmt ');
+                view.setUint32(16, 16, true);
+                view.setUint16(20, 1, true);
+                view.setUint16(22, numCh, true);
+                view.setUint32(24, sr, true);
+                view.setUint32(28, sr * numCh * 2, true);
+                view.setUint16(32, numCh * 2, true);
+                view.setUint16(34, 16, true);
+                writeStr(36, 'data');
+                view.setUint32(40, numFrames * numCh * 2, true);
+                let byteOffset = 44;
+                for (let i = 0; i < numFrames; i++) {
+                  for (let ch = 0; ch < numCh; ch++) {
+                    const sample = Math.max(-1, Math.min(1, offlineRec.channels[ch][i] || 0));
+                    view.setInt16(byteOffset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+                    byteOffset += 2;
+                  }
+                }
+                blob = new Blob([wavBuf], { type: 'audio/wav' });
+              }
+
+              const blobUrl = URL.createObjectURL(blob);
+              if (!streamAudioRef.current) {
+                const audio = new Audio();
+                audio.crossOrigin = 'anonymous';
+                audio.playsInline = true;
+                audio.preload = 'auto';
+                audio.setAttribute('playsinline', '');
+                audio.setAttribute('webkit-playsinline', '');
+                audio.addEventListener('ended', () => {
+                  if (handleNextRef.current) handleNextRef.current(true);
+                });
+                audio.addEventListener('timeupdate', () => {
+                  setCurrentTime(audio.currentTime);
+                });
+                audio.addEventListener('loadedmetadata', () => {
+                  if (audio.duration && isFinite(audio.duration)) {
+                    setDuration(audio.duration);
+                    if (pendingSeekRef.current > 0) {
+                      const seekTo = Math.min(audio.duration - 0.2, pendingSeekRef.current);
+                      audio.currentTime = seekTo;
+                      setCurrentTime(seekTo);
+                      pendingSeekRef.current = 0;
+                    }
+                  }
+                });
+                audio.addEventListener('error', () => {
+                  showToast('Error playing offline audio');
+                });
+                streamAudioRef.current = audio;
+              }
+              if (audioContextRef.current && audioContextRef.current.state !== 'running') {
+                audioContextRef.current.resume().catch(() => { });
+              }
+              streamAudioRef.current.src = blobUrl;
+              streamAudioRef.current.volume = isMuted ? 0 : volume;
+              streamAudioRef.current.playbackRate = effectiveRate;
+              streamAudioRef.current.preservesPitch = true;
+              await streamAudioRef.current.play();
+              return;
+            } catch (blobErr) {
+              console.warn('Blob offline play fallback to WebAudio:', blobErr);
+            }
+          }
+
+          initAudioContext();
           const buf = await getAudioBuffer(target);
           if (!buf) throw new Error('Buffer decode failed');
+          const ctx = audioContextRef.current;
+          if (!ctx) throw new Error('AudioContext unavailable');
+          if (ctx.state !== 'running') {
+            ctx.resume().catch(() => { });
+          }
           setDuration(buf.duration);
 
           const safeOffset = Math.max(0, Math.min(buf.duration - 0.2, offset));
           setCurrentTime(safeOffset);
 
-          const ctx = audioContextRef.current;
           const deckGain = ctx.createGain();
           if (fadeInDuration > 0) {
             const now = ctx.currentTime;
@@ -1453,10 +1676,19 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
           showToast('Could not play offline track');
         }
       } else if (target.url) {
+        if (offlineMode || !isOnline) {
+          setIsPlaying(false);
+          showToast('Song not saved for offline playback');
+          return;
+        }
         // Stream via HTML5 Audio element
         if (!streamAudioRef.current) {
           const audio = new Audio();
           audio.crossOrigin = 'anonymous';
+          audio.playsInline = true;
+          audio.preload = 'auto';
+          audio.setAttribute('playsinline', '');
+          audio.setAttribute('webkit-playsinline', '');
           audio.addEventListener('ended', () => {
             if (handleNextRef.current) handleNextRef.current(true);
           });
@@ -1519,11 +1751,16 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
 
       // Update MediaSession
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        const coverSrc = getCoverImg(target);
         navigator.mediaSession.metadata = new MediaMetadata({
           title: target.t || target.title,
           artist: target.a || target.artist || 'Uploaded',
-          album: target.category || 'Music Player',
-          artwork: [{ src: getCoverImg(target), sizes: '512x512', type: 'image/jpeg' }]
+          album: target.category || 'notspotify',
+          artwork: [
+            { src: coverSrc, sizes: '96x96', type: 'image/jpeg' },
+            { src: coverSrc, sizes: '192x192', type: 'image/jpeg' },
+            { src: coverSrc, sizes: '512x512', type: 'image/jpeg' }
+          ]
         });
         navigator.mediaSession.playbackState = 'playing';
       }
@@ -1718,7 +1955,8 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     initAudioContext();
     if (!currentTrackId) {
       if (tracks.length) {
-        const pool = tracks.filter((t) => !offlineMode || isAvailable(t));
+        const isOfflineNow = offlineMode || !isOnline;
+        const pool = tracks.filter((t) => !isOfflineNow || isAvailable(t));
         if (pool.length) playTrack(pool[0].id, pool.map((t) => t.id));
       }
       return;
@@ -1740,16 +1978,24 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         bufferSourceRef.current = null;
       }
     } else {
-      // If restored from lastPlayback and audio element/buffer hasn't been started yet
-      const hasActiveStream = streamAudioRef.current && streamAudioRef.current.src;
-      const hasCachedBuffer = currentTrack && audioBufferCache[currentTrack.id];
+      const isBlobStream = Boolean(streamAudioRef.current && streamAudioRef.current.src && streamAudioRef.current.src.startsWith('blob:'));
+      const isOfflineCurrent =
+        currentTrack &&
+        (currentTrack.kind === 'up' || savedIds.has(currentTrack.id) || Boolean(audioBufferCache[currentTrack.id]));
+
+      // If restored from lastPlayback or offline track needs starting, start via playTrack
+      const hasActiveStream = streamAudioRef.current && streamAudioRef.current.src && (isBlobStream || !isOfflineCurrent);
+      const hasCachedBuffer = !isBlobStream && currentTrack && audioBufferCache[currentTrack.id];
       if (currentTrack && !hasActiveStream && !hasCachedBuffer) {
         playTrack(currentTrackId, baseList, undefined, currentTime);
         return;
       }
 
+      if (audioContextRef.current && audioContextRef.current.state !== 'running') {
+        audioContextRef.current.resume().catch(() => { });
+      }
       setIsPlaying(true);
-      if (streamAudioRef.current && currentTrack && currentTrack.url) {
+      if (hasActiveStream && streamAudioRef.current) {
         streamAudioRef.current.playbackRate = playbackSpeedRef.current;
         streamAudioRef.current.preservesPitch = true;
         streamAudioRef.current.play().catch(() => { });
@@ -1803,7 +2049,11 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         saveLastPlayback(currentTrackId, s, duration);
       }
 
-      if (streamAudioRef.current && currentTrack && currentTrack.url) {
+      const isBlobSeek = Boolean(streamAudioRef.current && streamAudioRef.current.src && streamAudioRef.current.src.startsWith('blob:'));
+      const isOfflineSeek =
+        currentTrack &&
+        (currentTrack.kind === 'up' || savedIds.has(currentTrack.id) || Boolean(audioBufferCache[currentTrack.id]));
+      if (streamAudioRef.current && streamAudioRef.current.src && (isBlobSeek || !isOfflineSeek)) {
         streamAudioRef.current.currentTime = s;
         if (isPlaying) streamAudioRef.current.play().catch(() => { });
       } else if (currentTrack && audioBufferCache[currentTrack.id]) {
@@ -1838,6 +2088,112 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     },
     [duration, currentTrack, currentTrackId, isPlaying, audioBufferCache, saveLastPlayback, handleNext]
   );
+
+  // Refs for MediaSession headphone / lock-screen gesture handlers
+  const mediaHandlersRef = useRef({});
+  mediaHandlersRef.current = {
+    isPlaying,
+    currentTime,
+    duration,
+    handleTogglePlay,
+    handlePrev,
+    handleNext,
+    seekAudio,
+    saveLastPlayback,
+    currentTrackId
+  };
+
+  // Headphone gestures, Bluetooth controls, and Lock-screen MediaSession handlers
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const setHandler = (action, fn) => {
+      try {
+        ms.setActionHandler(action, fn);
+      } catch (e) { }
+    };
+
+    setHandler('play', () => {
+      if (audioContextRef.current && audioContextRef.current.state !== 'running') {
+        audioContextRef.current.resume().catch(() => { });
+      }
+      if (!mediaHandlersRef.current.isPlaying) {
+        mediaHandlersRef.current.handleTogglePlay();
+      }
+    });
+
+    setHandler('pause', () => {
+      if (mediaHandlersRef.current.isPlaying) {
+        mediaHandlersRef.current.handleTogglePlay();
+      }
+    });
+
+    setHandler('previoustrack', () => {
+      mediaHandlersRef.current.handlePrev();
+    });
+
+    setHandler('nexttrack', () => {
+      mediaHandlersRef.current.handleNext(true);
+    });
+
+    setHandler('seekbackward', (details) => {
+      const offset = details?.seekOffset || 10;
+      const nextPos = Math.max(0, mediaHandlersRef.current.currentTime - offset);
+      mediaHandlersRef.current.seekAudio(nextPos);
+    });
+
+    setHandler('seekforward', (details) => {
+      const offset = details?.seekOffset || 10;
+      const nextPos = Math.min(mediaHandlersRef.current.duration || 0, mediaHandlersRef.current.currentTime + offset);
+      mediaHandlersRef.current.seekAudio(nextPos);
+    });
+
+    setHandler('seekto', (details) => {
+      if (typeof details?.seekTime === 'number') {
+        mediaHandlersRef.current.seekAudio(details.seekTime);
+      }
+    });
+
+    setHandler('stop', () => {
+      if (mediaHandlersRef.current.isPlaying) {
+        mediaHandlersRef.current.handleTogglePlay();
+      }
+      mediaHandlersRef.current.seekAudio(0);
+    });
+
+    return () => {
+      ['play', 'pause', 'previoustrack', 'nexttrack', 'seekbackward', 'seekforward', 'seekto', 'stop'].forEach((a) =>
+        setHandler(a, null)
+      );
+    };
+  }, []);
+
+  // Keep lock-screen playbackState & progress bar synced
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    ms.playbackState = currentTrackId ? (isPlaying ? 'playing' : 'paused') : 'none';
+    if (currentTrackId && typeof ms.setPositionState === 'function' && duration > 0) {
+      try {
+        ms.setPositionState({
+          duration,
+          playbackRate: playbackSpeed || 1,
+          position: Math.min(duration, Math.max(0, currentTime))
+        });
+      } catch (e) { }
+    }
+  }, [isPlaying, currentTrackId, currentTime, duration, playbackSpeed]);
+
+  // Keep audio active when screen turns off / app goes to background
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (isPlayingRef.current && audioContextRef.current && audioContextRef.current.state !== 'running') {
+        audioContextRef.current.resume().catch(() => { });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
 
   // Time tracker for Web Audio
   useEffect(() => {
@@ -2148,18 +2504,20 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       showToast(`Saving "${target.t || target.title}" offline...`);
 
       try {
-        const buf = await getAudioBuffer(target);
-        if (!buf) throw new Error('Buffer retrieval failed');
-
-        const channels = [];
-        for (let i = 0; i < buf.numberOfChannels; i++) {
-          channels.push(new Float32Array(buf.getChannelData(i)));
+        let arrayBuf = null;
+        if (target.kind === 'up') {
+          const r = await kv.get('up:' + id);
+          if (r && r.data) arrayBuf = r.data.slice(0);
+        } else if (target.url) {
+          const resp = await fetch(target.url);
+          if (!resp.ok) throw new Error('Network response not ok');
+          arrayBuf = await resp.arrayBuffer();
         }
+        if (!arrayBuf) throw new Error('Audio download failed');
 
         await kv.set(scopedKey('saved:' + id), {
-          length: buf.length,
-          sampleRate: buf.sampleRate,
-          channels,
+          data: arrayBuf,
+          mimeType: target.format ? `audio/${target.format}` : 'audio/mpeg',
           meta: target
         });
 
@@ -2327,6 +2685,32 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       if (target) showToast(`Deleted "${target.name}"`);
     },
     [requireSignIn, playlists, persistPlaylists, showToast]
+  );
+
+  const handleSavePlaylistOffline = useCallback(
+    async (playlistId) => {
+      if (!requireSignIn('download playlists offline', () => handleSavePlaylistOffline(playlistId))) return;
+      if (!isOnline) {
+        showToast('Connect to the internet to download new songs');
+        return;
+      }
+      const pl = playlists.find((p) => p.id === playlistId);
+      if (!pl || !pl.trackIds || pl.trackIds.length === 0) {
+        showToast('Playlist has no songs to save');
+        return;
+      }
+      const toSave = pl.trackIds.filter((id) => tracksMap[id] && !savedIds.has(id) && tracksMap[id].kind !== 'up');
+      if (toSave.length === 0) {
+        showToast('All songs in this playlist are already saved offline');
+        return;
+      }
+      showToast(`Saving ${toSave.length} song${toSave.length === 1 ? '' : 's'} for offline...`);
+      for (const id of toSave) {
+        await handleSaveOffline(id);
+      }
+      showToast(`"${pl.name}" is now available offline!`);
+    },
+    [requireSignIn, isOnline, playlists, tracksMap, savedIds, handleSaveOffline, showToast]
   );
 
   const handleToggleTrackInPlaylist = useCallback(
@@ -2840,23 +3224,175 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                 </>
               ) : (
                 <>
-              {/* 1. Hero */}
-              <section className="hero-block">
-                <div className="hero-content">
-                  <div className="hero-welcome">
-                    <span>Welcome{isSignedIn && clerkUser?.fullName ? ',' : ''}</span>
-                    {isSignedIn && clerkUser?.fullName && (
-                      <span className="hero-user-name">{clerkUser.fullName}</span>
-                    )}
+                  {/* 1. Hero */}
+                  <section className="hero-block">
+                    <div className="hero-content">
+                      <div className="hero-welcome">
+                        <span>Welcome{isSignedIn && clerkUser?.fullName ? ',' : ''}</span>
+                        {isSignedIn && clerkUser?.fullName && (
+                          <span className="hero-user-name">
+                            {clerkUser.fullName.trim().split(/\s+/)[0]}
+                          </span>
+                        )}
+                      </div>
+                      <h1>Everything you love. Ready to play.</h1>
+                      <p className="hero-sub">
+                        Stream, organize, and save your personal music collection anywhere.
+                      </p>
+                      <div className="hero-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={filteredTracks.length === 0}
+                          onClick={() => {
+                            if (filteredTracks.length === 0) return;
+                            const ids = filteredTracks.map((t) => t.id);
+                            const shuffled = [...ids].sort(() => Math.random() - 0.5);
+                            playTrack(shuffled[0], shuffled);
+                          }}
+                        >
+                          <Icon name="shuf" size={18} /> Shuffle all
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => {
+                            if (!requireSignIn('upload music', () => {
+                              setUploadModalFile(null);
+                              setUploadModalOpen(true);
+                            })) return;
+                            setUploadModalFile(null);
+                            setUploadModalOpen(true);
+                          }}
+                        >
+                          <Icon name="up" size={18} /> Upload
+                        </button>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* 2. Drop zone */}
+                  <div
+                    className="drop-card"
+                    style={{ cursor: 'pointer', marginBottom: 'var(--space-lg)' }}
+                    onClick={() => {
+                      if (!requireSignIn('upload music', () => {
+                        setUploadModalFile(null);
+                        setUploadModalOpen(true);
+                      })) return;
+                      setUploadModalFile(null);
+                      setUploadModalOpen(true);
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        if (!requireSignIn('upload music', () => {
+                          setUploadModalFile(null);
+                          setUploadModalOpen(true);
+                        })) return;
+                        setUploadModalFile(null);
+                        setUploadModalOpen(true);
+                      }
+                    }}
+                  >
+                    <div className="drop-card-title">Drop a song</div>
+                    <div className="format-chips">
+                      <span className="chip">MP3</span>
+                      <span className="chip">WAV</span>
+                      <span className="chip">M4A</span>
+                      <span className="chip">OGG</span>
+                      <span className="chip">FLAC</span>
+                    </div>
+                    <button type="button" className="btn btn-accent">
+                      <Icon name="up" size={18} /> Choose file
+                    </button>
                   </div>
-                  <h1>Everything you love. Ready to play.</h1>
-                  <p className="hero-sub">
-                    Stream, organize, and save your personal music collection anywhere.
-                  </p>
-                  <div className="hero-actions">
+
+                  {/* 3. Stat tiles */}
+                  <div className="kpi-grid">
+                    <div className="kpi-tile">
+                      <div className="kpi-title">Total Songs</div>
+                      <div className="kpi-value">{tracks.length}</div>
+                      <div className="kpi-sub">Cloud Library</div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-title">Playlists</div>
+                      <div className="kpi-value">{isSignedIn || playlists.length > 0 ? playlists.length : 0}</div>
+                      <div className="kpi-sub">{isSignedIn ? 'Personal' : 'Sign in to save'}</div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-title">Liked</div>
+                      <div className="kpi-value">{isSignedIn || likedIds.size > 0 ? likedIds.size : 0}</div>
+                      <div className="kpi-sub">{isSignedIn ? 'Favorites' : 'Sign in to save'}</div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-title">Saved Offline</div>
+                      <div className="kpi-value">{isSignedIn || savedIds.size > 0 ? savedIds.size : 0}</div>
+                      <div className="kpi-sub">Device Cache</div>
+                    </div>
+                  </div>
+
+                  {/* 4. Guest merge banner (conditional) */}
+                  {guestMergeOffer && isSignedIn && (
+                    <div
+                      className="pl-form"
+                      style={{
+                        background: 'var(--color-secondary-soft)',
+                        borderColor: 'var(--color-border-strong)',
+                        marginBottom: 'var(--space-lg)'
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: '0.9375rem', marginBottom: '4px' }}>
+                        Merge guest likes &amp; playlists?
+                      </div>
+                      <div style={{ fontSize: '0.875rem', color: 'var(--color-text-secondary)', marginBottom: '12px' }}>
+                        You have {guestMergeOffer.likes.length} liked song{guestMergeOffer.likes.length === 1 ? '' : 's'} and{' '}
+                        {guestMergeOffer.playlists.length} playlist{guestMergeOffer.playlists.length === 1 ? '' : 's'} from guest mode.
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button type="button" className="btn btn-primary" onClick={handleMergeGuestData}>
+                          Merge into account
+                        </button>
+                        <button type="button" className="btn btn-secondary" onClick={handleDiscardGuestData}>
+                          Discard
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 5. Category chips */}
+                  <CategoryChips
+                    activeCategory={activeCategory}
+                    onSelectCategory={setActiveCategory}
+                  />
+
+                  {/* 6. 01 Quick actions */}
+                  <div className="section-header">
+                    <div className="section-header-left">
+                      <span className="eyebrow">01  Quick actions</span>
+                      <h2>Jump right in</h2>
+                    </div>
+                  </div>
+                  <div className="quick-actions">
                     <button
                       type="button"
-                      className="btn btn-primary"
+                      className="btn btn-secondary"
+                      onClick={() => setActiveView('library')}
+                    >
+                      <Icon name="heart" size={16} /> Liked
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setActiveView('library')}
+                    >
+                      <Icon name="dl" size={16} /> Downloads
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
                       disabled={filteredTracks.length === 0}
                       onClick={() => {
                         if (filteredTracks.length === 0) return;
@@ -2865,344 +3401,202 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                         playTrack(shuffled[0], shuffled);
                       }}
                     >
-                      <Icon name="shuf" size={18} /> Shuffle all
+                      <Icon name="shuf" size={16} /> Shuffle
                     </button>
-                    {isSignedIn && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setActiveView('library')}
+                    >
+                      <Icon name="plus" size={16} /> New playlist
+                    </button>
+                  </div>
+
+                  {/* 7. 02 Continue listening & Recently played */}
+                  <div className="section-header">
+                    <div className="section-header-left">
+                      <span className="eyebrow">02  Listen</span>
+                      <h2>Recently played ({recentlyPlayedTracks.length})</h2>
+                      <p className="section-desc">Pick up where you left off or revisit recent tracks.</p>
+                    </div>
+                    {recentlyPlayedTracks.length > 0 && (
                       <button
                         type="button"
                         className="btn btn-secondary"
-                        onClick={() => {
-                          setUploadModalFile(null);
-                          setUploadModalOpen(true);
-                        }}
+                        style={{ minHeight: '36px', padding: '0 14px', fontSize: '0.875rem' }}
+                        onClick={handleClearHistory}
                       >
-                        <Icon name="up" size={18} /> Upload
+                        Clear history
                       </button>
                     )}
                   </div>
-                </div>
-              </section>
 
-              {/* 2. Drop zone (signed-in) */}
-              {isSignedIn && (
-                <div
-                  className="drop-card"
-                  style={{ cursor: 'pointer', marginBottom: 'var(--space-lg)' }}
-                  onClick={() => {
-                    setUploadModalFile(null);
-                    setUploadModalOpen(true);
-                  }}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      setUploadModalFile(null);
-                      setUploadModalOpen(true);
-                    }
-                  }}
-                >
-                  <div className="drop-card-title">Drop a song</div>
-                  <div className="format-chips">
-                    <span className="chip">MP3</span>
-                    <span className="chip">WAV</span>
-                    <span className="chip">M4A</span>
-                    <span className="chip">OGG</span>
-                    <span className="chip">FLAC</span>
-                  </div>
-                  <button type="button" className="btn btn-accent">
-                    <Icon name="up" size={18} /> Choose file
-                  </button>
-                </div>
-              )}
-
-              {/* 3. Stat tiles */}
-              <div className="kpi-grid">
-                <div className="kpi-tile">
-                  <div className="kpi-title">Total Songs</div>
-                  <div className="kpi-value">{tracks.length}</div>
-                  <div className="kpi-sub">Cloud Library</div>
-                </div>
-                <div className="kpi-tile">
-                  <div className="kpi-title">Playlists</div>
-                  <div className="kpi-value">{isSignedIn ? playlists.length : 0}</div>
-                  <div className="kpi-sub">{isSignedIn ? 'Personal' : 'Sign in to save'}</div>
-                </div>
-                <div className="kpi-tile">
-                  <div className="kpi-title">Liked</div>
-                  <div className="kpi-value">{isSignedIn ? likedIds.size : 0}</div>
-                  <div className="kpi-sub">{isSignedIn ? 'Favorites' : 'Sign in to save'}</div>
-                </div>
-                <div className="kpi-tile">
-                  <div className="kpi-title">Saved Offline</div>
-                  <div className="kpi-value">{isSignedIn ? savedIds.size : 0}</div>
-                  <div className="kpi-sub">Device Cache</div>
-                </div>
-              </div>
-
-              {/* 4. Guest merge banner (conditional) */}
-              {guestMergeOffer && isSignedIn && (
-                <div
-                  className="pl-form"
-                  style={{
-                    background: 'var(--color-secondary-soft)',
-                    borderColor: 'var(--color-border-strong)',
-                    marginBottom: 'var(--space-lg)'
-                  }}
-                >
-                  <div style={{ fontWeight: 700, fontSize: '0.9375rem', marginBottom: '4px' }}>
-                    Merge guest likes &amp; playlists?
-                  </div>
-                  <div style={{ fontSize: '0.875rem', color: 'var(--color-text-secondary)', marginBottom: '12px' }}>
-                    You have {guestMergeOffer.likes.length} liked song{guestMergeOffer.likes.length === 1 ? '' : 's'} and{' '}
-                    {guestMergeOffer.playlists.length} playlist{guestMergeOffer.playlists.length === 1 ? '' : 's'} from guest mode.
-                  </div>
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                    <button type="button" className="btn btn-primary" onClick={handleMergeGuestData}>
-                      Merge into account
-                    </button>
-                    <button type="button" className="btn btn-secondary" onClick={handleDiscardGuestData}>
-                      Discard
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* 5. Category chips */}
-              <CategoryChips
-                activeCategory={activeCategory}
-                onSelectCategory={setActiveCategory}
-              />
-
-              {/* 6. 01 Quick actions */}
-              <div className="section-header">
-                <div className="section-header-left">
-                  <span className="eyebrow">01  Quick actions</span>
-                  <h2>Jump right in</h2>
-                </div>
-              </div>
-              <div className="quick-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setActiveView('library')}
-                >
-                  <Icon name="heart" size={16} /> Liked
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setActiveView('library')}
-                >
-                  <Icon name="dl" size={16} /> Downloads
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={filteredTracks.length === 0}
-                  onClick={() => {
-                    if (filteredTracks.length === 0) return;
-                    const ids = filteredTracks.map((t) => t.id);
-                    const shuffled = [...ids].sort(() => Math.random() - 0.5);
-                    playTrack(shuffled[0], shuffled);
-                  }}
-                >
-                  <Icon name="shuf" size={16} /> Shuffle
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setActiveView('library')}
-                >
-                  <Icon name="plus" size={16} /> New playlist
-                </button>
-              </div>
-
-              {/* 7. 02 Continue listening & Recently played */}
-              <div className="section-header">
-                <div className="section-header-left">
-                  <span className="eyebrow">02  Listen</span>
-                  <h2>Recently played ({recentlyPlayedTracks.length})</h2>
-                  <p className="section-desc">Pick up where you left off or revisit recent tracks.</p>
-                </div>
-                {recentlyPlayedTracks.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    style={{ minHeight: '36px', padding: '0 14px', fontSize: '0.875rem' }}
-                    onClick={handleClearHistory}
-                  >
-                    Clear history
-                  </button>
-                )}
-              </div>
-
-              {continueTrack && lastPlayback && (!isPlaying || currentTrackId !== continueTrack.id) && (
-                <div className="cl-card">
-                  <CoverImage track={continueTrack} />
-                  <div className="cl-info">
-                    <div className="cl-label">Continue listening</div>
-                    <div className="tt">{continueTrack.t || continueTrack.title}</div>
-                    <div className="sub">
-                      {continueTrack.a || continueTrack.artist || 'Uploaded'} •{' '}
-                      {formatTime(lastPlayback.position)} / {formatTime(lastPlayback.duration)}
-                    </div>
-                    <div className="cl-bar">
-                      <div
-                        className="cl-bar-fill"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            Math.max(
-                              0,
-                              lastPlayback.duration > 0
-                                ? (lastPlayback.position / lastPlayback.duration) * 100
-                                : 0
-                            )
-                          )}%`
-                        }}
-                      />
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-accent"
-                    onClick={() =>
-                      playTrack(continueTrack.id, [continueTrack.id], undefined, lastPlayback.position)
-                    }
-                  >
-                    <Icon name="play" size={16} /> Resume
-                  </button>
-                </div>
-              )}
-
-              {recentlyPlayedTracks.length > 0 ? (
-                <AlbumCarousel
-                  tracks={recentlyPlayedTracks}
-                  onPlayTrack={(id, ids) => playTrack(id, ids)}
-                />
-              ) : (
-                <p className="empty" style={{ paddingTop: '12px', paddingBottom: '12px' }}>
-                  Nothing here yet — play any song for 10 seconds to build your history.
-                </p>
-              )}
-
-              {/* 8. 03 Featured */}
-              <div className="section-header">
-                <div className="section-header-left">
-                  <span className="eyebrow">03  Featured</span>
-                  <h2>Curated collections</h2>
-                  <p className="section-desc">Instant mixes grouped by mood and genre.</p>
-                </div>
-              </div>
-              <FeaturedCards
-                tracks={tracks}
-                offline={offlineMode}
-                isAvailable={isAvailable}
-                onPlayPlaylist={(ids) => playTrack(ids[0], ids)}
-                onLikeAll={(ids) => {
-                  if (!requireSignIn('save liked songs')) return;
-                  setLikedIds((prev) => {
-                    const next = new Set(prev);
-                    ids.forEach((id) => next.add(id));
-                    const arr = [...next];
-                    kv.set('liked', arr);
-                    markPendingSync('likedUpdatedAt');
-                    if (isOnline) syncWithCloud({ liked: arr, likedUpdatedAt: Date.now() });
-                    return next;
-                  });
-                  showToast('Added to liked songs');
-                }}
-                onDownloadAll={async (ids) => {
-                  if (!requireSignIn('download songs offline')) return;
-                  let n = 0;
-                  for (const id of ids) {
-                    if (!savedIds.has(id)) {
-                      await handleSaveOffline(id);
-                      n++;
-                    }
-                  }
-                  if (!n) showToast('Everything here is already saved');
-                }}
-                onOpenUpload={() => {
-                  if (!requireSignIn('upload music', () => {
-                    setUploadModalFile(null);
-                    setUploadModalOpen(true);
-                  })) return;
-                  setUploadModalFile(null);
-                  setUploadModalOpen(true);
-                }}
-              />
-
-              {/* 9. 04 Browse popular & genres */}
-              <div className="section-header">
-                <div className="section-header-left">
-                  <span className="eyebrow">04  Browse</span>
-                  <h2>Popular &amp; genres ({filteredTracks.length})</h2>
-                  <p className="section-desc">Explore trending tracks and genre playlists.</p>
-                </div>
-                <button
-                  type="button"
-                  className="section-link"
-                  onClick={() => setActiveView('library')}
-                >
-                  All →
-                </button>
-              </div>
-              <AlbumCarousel
-                tracks={filteredTracks}
-                onPlayTrack={(id, ids) => playTrack(id, ids)}
-              />
-
-              <div className="list plr" style={{ marginTop: 'var(--space-md)' }}>
-                {PLAYLISTS.map((p, idx) => {
-                  const genreTracks = tracks.filter((t) =>
-                    ((t.category || t.tag) || '').toLowerCase() === p.tag.toLowerCase()
-                  );
-                  const first = genreTracks[0];
-                  if (!first) return null;
-                  const genreIds = genreTracks.map((t) => t.id);
-
-                  return (
-                    <div
-                      key={idx}
-                      className="row"
-                      onClick={() => playTrack(first.id, genreIds)}
-                    >
-                      <div className="cov">
-                        <img src={getCoverImg(first)} alt={p.name} loading="lazy" />
-                      </div>
-                      <div className="tx">
-                        <div className="tt">{p.name}</div>
+                  {continueTrack && lastPlayback && (!isPlaying || currentTrackId !== continueTrack.id) && (
+                    <div className="cl-card">
+                      <CoverImage track={continueTrack} />
+                      <div className="cl-info">
+                        <div className="cl-label">Continue listening</div>
+                        <div className="tt">{continueTrack.t || continueTrack.title}</div>
                         <div className="sub">
-                          By {p.by} • {genreTracks.length} songs
+                          {continueTrack.a || continueTrack.artist || 'Uploaded'} •{' '}
+                          {formatTime(lastPlayback.position)} / {formatTime(lastPlayback.duration)}
+                        </div>
+                        <div className="cl-bar">
+                          <div
+                            className="cl-bar-fill"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.max(
+                                  0,
+                                  lastPlayback.duration > 0
+                                    ? (lastPlayback.position / lastPlayback.duration) * 100
+                                    : 0
+                                )
+                              )}%`
+                            }}
+                          />
                         </div>
                       </div>
-                      <span className="pb">
-                        <Icon name="play" size={18} />
-                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-accent"
+                        onClick={() =>
+                          playTrack(continueTrack.id, [continueTrack.id], undefined, lastPlayback.position)
+                        }
+                      >
+                        <Icon name="play" size={16} /> Resume
+                      </button>
                     </div>
-                  );
-                })}
-              </div>
+                  )}
 
-              {/* 10. 05 Your library */}
-              <div className="section-header">
-                <div className="section-header-left">
-                  <span className="eyebrow">05  Your library</span>
-                  <h2>All tracks ({filteredTracks.length})</h2>
-                  <p className="section-desc">Your complete music collection ready to stream.</p>
-                </div>
-              </div>
-              <TrackList
-                tracks={filteredTracks}
-                currentTrackId={currentTrackId}
-                isAvailable={isAvailable}
-                onPlayTrack={(id, ids) => playTrack(id, ids)}
-                onOpenOptions={(id) => setOptionsTrackId(id)}
-                showRanks={true}
-                allowExpand={true}
-              />
+                  {recentlyPlayedTracks.length > 0 ? (
+                    <AlbumCarousel
+                      tracks={recentlyPlayedTracks}
+                      onPlayTrack={(id, ids) => playTrack(id, ids)}
+                    />
+                  ) : (
+                    <p className="empty" style={{ paddingTop: '12px', paddingBottom: '12px' }}>
+                      Nothing here yet — play any song for 10 seconds to build your history.
+                    </p>
+                  )}
+
+                  {/* 8. 03 Featured */}
+                  <div className="section-header">
+                    <div className="section-header-left">
+                      <span className="eyebrow">03  Featured</span>
+                      <h2>Curated collections</h2>
+                      <p className="section-desc">Instant mixes grouped by mood and genre.</p>
+                    </div>
+                  </div>
+                  <FeaturedCards
+                    tracks={tracks}
+                    offline={offlineMode}
+                    isAvailable={isAvailable}
+                    onPlayPlaylist={(ids) => playTrack(ids[0], ids)}
+                    onLikeAll={(ids) => {
+                      if (!requireSignIn('save liked songs')) return;
+                      setLikedIds((prev) => {
+                        const next = new Set(prev);
+                        ids.forEach((id) => next.add(id));
+                        const arr = [...next];
+                        kv.set('liked', arr);
+                        markPendingSync('likedUpdatedAt');
+                        if (isOnline) syncWithCloud({ liked: arr, likedUpdatedAt: Date.now() });
+                        return next;
+                      });
+                      showToast('Added to liked songs');
+                    }}
+                    onDownloadAll={async (ids) => {
+                      if (!requireSignIn('download songs offline')) return;
+                      let n = 0;
+                      for (const id of ids) {
+                        if (!savedIds.has(id)) {
+                          await handleSaveOffline(id);
+                          n++;
+                        }
+                      }
+                      if (!n) showToast('Everything here is already saved');
+                    }}
+                    onOpenUpload={() => {
+                      if (!requireSignIn('upload music', () => {
+                        setUploadModalFile(null);
+                        setUploadModalOpen(true);
+                      })) return;
+                      setUploadModalFile(null);
+                      setUploadModalOpen(true);
+                    }}
+                  />
+
+                  {/* 9. 04 Browse popular & genres */}
+                  <div className="section-header">
+                    <div className="section-header-left">
+                      <span className="eyebrow">04  Browse</span>
+                      <h2>Popular &amp; genres ({filteredTracks.length})</h2>
+                      <p className="section-desc">Explore trending tracks and genre playlists.</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="section-link"
+                      onClick={() => setActiveView('library')}
+                    >
+                      All →
+                    </button>
+                  </div>
+                  <AlbumCarousel
+                    tracks={filteredTracks}
+                    onPlayTrack={(id, ids) => playTrack(id, ids)}
+                  />
+
+                  <div className="list plr" style={{ marginTop: 'var(--space-md)' }}>
+                    {PLAYLISTS.map((p, idx) => {
+                      const genreTracks = tracks.filter((t) =>
+                        ((t.category || t.tag) || '').toLowerCase() === p.tag.toLowerCase()
+                      );
+                      const first = genreTracks[0];
+                      if (!first) return null;
+                      const genreIds = genreTracks.map((t) => t.id);
+
+                      return (
+                        <div
+                          key={idx}
+                          className="row"
+                          onClick={() => playTrack(first.id, genreIds)}
+                        >
+                          <div className="cov">
+                            <img src={getCoverImg(first)} alt={p.name} loading="lazy" />
+                          </div>
+                          <div className="tx">
+                            <div className="tt">{p.name}</div>
+                            <div className="sub">
+                              By {p.by} • {genreTracks.length} songs
+                            </div>
+                          </div>
+                          <span className="pb">
+                            <Icon name="play" size={18} />
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* 10. 05 Your library */}
+                  <div className="section-header">
+                    <div className="section-header-left">
+                      <span className="eyebrow">05  Your library</span>
+                      <h2>All tracks ({filteredTracks.length})</h2>
+                      <p className="section-desc">Your complete music collection ready to stream.</p>
+                    </div>
+                  </div>
+                  <TrackList
+                    tracks={filteredTracks}
+                    currentTrackId={currentTrackId}
+                    isAvailable={isAvailable}
+                    onPlayTrack={(id, ids) => playTrack(id, ids)}
+                    onOpenOptions={(id) => setOptionsTrackId(id)}
+                    showRanks={true}
+                    allowExpand={true}
+                  />
                 </>
               )}
             </div>
@@ -3233,6 +3627,10 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
               isSignedIn={isSignedIn}
               isAvailable={isAvailable}
               onOpenUpload={() => {
+                if (!requireSignIn('upload music', () => {
+                  setUploadModalFile(null);
+                  setUploadModalOpen(true);
+                })) return;
                 setUploadModalFile(null);
                 setUploadModalOpen(true);
               }}
@@ -3245,6 +3643,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
               onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
               onReorderPlaylistTrack={handleReorderPlaylistTrack}
               onToggleTrackInPlaylist={handleToggleTrackInPlaylist}
+              onSavePlaylistOffline={handleSavePlaylistOffline}
             />
           )}
 
@@ -3273,6 +3672,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
               isSyncing={isSyncing}
               hasPendingSync={hasPendingSync}
               onToggleOffline={() => {
+                if (!requireSignIn('use offline mode')) return;
                 const next = !offlineMode;
                 setOfflineMode(next);
                 showToast(next ? 'Offline mode on' : 'Offline mode off');
@@ -3297,6 +3697,10 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                 });
               }}
               onOpenUpload={() => {
+                if (!requireSignIn('upload music', () => {
+                  setUploadModalFile(null);
+                  setUploadModalOpen(true);
+                })) return;
                 setUploadModalFile(null);
                 setUploadModalOpen(true);
               }}
@@ -3324,13 +3728,17 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                 showToast('Offline copies removed');
               }}
               onClearHistory={handleClearHistory}
+              onOpenTour={() => {
+                setTourStep(0);
+                setTourOpen(true);
+              }}
             />
           )}
 
           <footer className="app-footer">
             <div>
               <div className="footer-wordmark">
-                Music Player<span>.</span>
+                notspotify<span>.</span>
               </div>
               <p className="section-desc" style={{ marginTop: '4px' }}>
                 Your music, anywhere.
@@ -3464,6 +3872,37 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         onClose={() => setSpeedSheetOpen(false)}
         onChangeSpeed={handleChangePlaybackSpeed}
         onToggleKeepSpeed={handleToggleKeepSpeed}
+      />
+
+      {/* One-Time Signed-In Navigation Tour */}
+      <OnboardingTour
+        isOpen={tourOpen}
+        stepIndex={tourStep}
+        userFirstName={clerkUser?.fullName ? clerkUser.fullName.trim().split(/\s+/)[0] : ''}
+        onNext={() => setTourStep((prev) => prev + 1)}
+        onPrev={() => setTourStep((prev) => Math.max(0, prev - 1))}
+        onSkip={() => {
+          setTourOpen(false);
+          if (clerkUser?.id) {
+            try {
+              localStorage.setItem(`notspotify_tour_seen_${clerkUser.id}`, 'true');
+            } catch (e) { }
+          }
+          setActiveView('home');
+        }}
+        onClose={() => {
+          setTourOpen(false);
+          if (clerkUser?.id) {
+            try {
+              localStorage.setItem(`notspotify_tour_seen_${clerkUser.id}`, 'true');
+            } catch (e) { }
+          }
+          setActiveView('home');
+        }}
+        onNavigate={(v) => {
+          setActiveView(v);
+          setNowPlayingOpen(false);
+        }}
       />
 
       {/* Toast Notification */}

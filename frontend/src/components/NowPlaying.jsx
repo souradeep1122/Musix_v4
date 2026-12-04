@@ -116,7 +116,9 @@ export default function NowPlaying({
   // Handle waveform scrubbing
   const handlePointerDown = (e) => {
     isDraggingRef.current = true;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch (err) { }
     seekFromPointer(e);
   };
 

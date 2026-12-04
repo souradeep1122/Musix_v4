@@ -1,12 +1,11 @@
-const APP_CACHE = 'music-player-shell-v1';
-const MEDIA_CACHE = 'music-player-media-v1';
+const APP_CACHE = 'notsportify-shell-v2';
+const MEDIA_CACHE = 'notsportify-media-v2';
 
 const SHELL_URLS = [
   '/',
   '/index.html',
   '/manifest.webmanifest',
-  '/icon-192.png',
-  '/icon-512.png'
+  '/icon.png'
 ];
 
 self.addEventListener('install', (event) => {

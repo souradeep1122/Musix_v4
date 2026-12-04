@@ -22,7 +22,8 @@ export default function LibraryView({
   onPlayPlaylist,
   onRemoveTrackFromPlaylist,
   onReorderPlaylistTrack,
-  onToggleTrackInPlaylist
+  onToggleTrackInPlaylist,
+  onSavePlaylistOffline
 }) {
   const [selectedPlaylistId, setSelectedPlaylistId] = useState(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -276,6 +277,15 @@ export default function LibraryView({
           </button>
           <button
             type="button"
+            className={`btn ${validTracks.length > 0 && validTracks.every((t) => isAvailable(t)) ? 'btn-accent' : 'btn-secondary'}`}
+            disabled={count === 0}
+            onClick={() => onSavePlaylistOffline && onSavePlaylistOffline(selectedPlaylist.id)}
+          >
+            <Icon name={validTracks.length > 0 && validTracks.every((t) => isAvailable(t)) ? 'check' : 'dl'} size={16} />
+            {validTracks.length > 0 && validTracks.every((t) => isAvailable(t)) ? 'Saved offline' : 'Save offline'}
+          </button>
+          <button
+            type="button"
             className="btn btn-secondary"
             onClick={() => {
               setIsRenaming(true);
@@ -328,8 +338,7 @@ export default function LibraryView({
                     </span>
                     <div className="tt">{track.t || track.title}</div>
                     <div className="sub">
-                      {track.a || track.artist || 'Uploaded'} •{' '}
-                      {formatTime(track.dur || track.duration || 180)}
+                      {track.a || track.artist || 'Uploaded'}
                       <span className="cat-pill">
                         {track.category || track.tag || 'Bollywood'}
                       </span>
@@ -382,40 +391,36 @@ export default function LibraryView({
   // MAIN LIBRARY VIEW
   return (
     <div>
-      {isSignedIn && (
-        <>
-          <div className="section-header" style={{ marginTop: 'var(--space-md)' }}>
-            <div className="section-header-left">
-              <span className="eyebrow">01  Upload</span>
-              <h2>Add to your library</h2>
-              <p className="section-desc">Upload MP3, WAV, M4A or other audio files to Cloud &amp; MongoDB.</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="drop-card"
-            style={{ width: '100%', textAlign: 'left', cursor: 'pointer', marginBottom: 'var(--space-lg)' }}
-            onClick={onOpenUpload}
-          >
-            <div className="drop-card-title">Drop a song or choose a file</div>
-            <div className="format-chips">
-              <span className="chip">MP3</span>
-              <span className="chip">WAV</span>
-              <span className="chip">M4A</span>
-              <span className="chip">OGG</span>
-              <span className="chip">FLAC</span>
-            </div>
-            <span className="btn btn-accent">
-              <Icon name="up" size={18} /> Choose file
-            </span>
-          </button>
-        </>
-      )}
+      <div className="section-header" style={{ marginTop: 'var(--space-md)' }}>
+        <div className="section-header-left">
+          <span className="eyebrow">01  Upload</span>
+          <h2>Add to your library</h2>
+          <p className="section-desc">Upload MP3, WAV, M4A or other audio files to Cloud &amp; MongoDB.</p>
+        </div>
+      </div>
+      <button
+        type="button"
+        className="drop-card"
+        style={{ width: '100%', textAlign: 'left', cursor: 'pointer', marginBottom: 'var(--space-lg)' }}
+        onClick={onOpenUpload}
+      >
+        <div className="drop-card-title">Drop a song or choose a file</div>
+        <div className="format-chips">
+          <span className="chip">MP3</span>
+          <span className="chip">WAV</span>
+          <span className="chip">M4A</span>
+          <span className="chip">OGG</span>
+          <span className="chip">FLAC</span>
+        </div>
+        <span className="btn btn-accent">
+          <Icon name="up" size={18} /> Choose file
+        </span>
+      </button>
 
       {/* USER-CREATED PLAYLISTS */}
-      <div className="section-header" style={{ marginTop: isSignedIn ? 'var(--space-lg)' : 'var(--space-md)' }}>
+      <div className="section-header" style={{ marginTop: 'var(--space-lg)' }}>
         <div className="section-header-left">
-          <span className="eyebrow">{isSignedIn ? '02' : '01'}  Playlists</span>
+          <span className="eyebrow">02  Playlists</span>
           <h2>Your playlists ({playlists.length})</h2>
           <p className="section-desc">Organize tracks into custom collections.</p>
         </div>
@@ -540,6 +545,17 @@ export default function LibraryView({
                   >
                     <Icon name="plus" size={16} />
                   </button>
+                  <button
+                    type="button"
+                    className={`btn ${validTracks.length > 0 && validTracks.every((t) => isAvailable(t)) ? 'btn-accent' : 'btn-secondary'}`}
+                    style={{ minHeight: '38px', padding: '0 12px', fontSize: '0.875rem' }}
+                    disabled={count === 0}
+                    onClick={() => onSavePlaylistOffline && onSavePlaylistOffline(pl.id)}
+                    aria-label={`Save ${pl.name} offline`}
+                    title={validTracks.length > 0 && validTracks.every((t) => isAvailable(t)) ? 'Saved offline' : 'Save playlist offline'}
+                  >
+                    <Icon name={validTracks.length > 0 && validTracks.every((t) => isAvailable(t)) ? 'check' : 'dl'} size={16} />
+                  </button>
                 </div>
               </div>
             );
@@ -550,7 +566,7 @@ export default function LibraryView({
       {/* AVAILABLE OFFLINE */}
       <div className="section-header">
         <div className="section-header-left">
-          <span className="eyebrow">{isSignedIn ? '03' : '02'}  Offline</span>
+          <span className="eyebrow">03  Offline</span>
           <h2>Available offline ({offlineTracks.length})</h2>
           <p className="section-desc">Saved on this device for playback without internet.</p>
         </div>
@@ -578,7 +594,7 @@ export default function LibraryView({
       {/* LIKED SONGS */}
       <div className="section-header">
         <div className="section-header-left">
-          <span className="eyebrow">{isSignedIn ? '04' : '03'}  Liked</span>
+          <span className="eyebrow">04  Liked</span>
           <h2>Liked songs ({likedTracks.length})</h2>
           <p className="section-desc">Tracks you marked with a heart.</p>
         </div>

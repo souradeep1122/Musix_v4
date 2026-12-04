@@ -1,7 +1,6 @@
 import React from 'react';
 import CoverImage from './CoverImage';
 import Icon from './Icon';
-import { formatTime } from '../utils/cleaner';
 
 export default function TrackRow({
   track,
@@ -11,7 +10,6 @@ export default function TrackRow({
   onPlay,
   onOpenOptions
 }) {
-  const durationText = formatTime(track.dur || track.duration || 180);
   const categoryText = track.category || track.tag || 'Bollywood';
   const paddedRank = rank ? String(rank).padStart(2, '0') : null;
 
@@ -39,8 +37,7 @@ export default function TrackRow({
       <div className="tx">
         <div className="tt">{track.t || track.title}</div>
         <div className="sub">
-          {track.a || track.artist || 'Uploaded'} •{' '}
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem' }}>{durationText}</span>
+          {track.a || track.artist || 'Uploaded'}
           <span className="cat-pill">{categoryText}</span>
         </div>
       </div>
