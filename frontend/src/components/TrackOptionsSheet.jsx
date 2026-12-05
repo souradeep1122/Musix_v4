@@ -157,7 +157,7 @@ export default function TrackOptionsSheet({
                   onClose();
                 }}
               >
-                <Icon name="trash" /> Delete song from Cloudinary &amp; MongoDB
+                <Icon name="trash" /> Delete song
               </button>
             )}
           </>

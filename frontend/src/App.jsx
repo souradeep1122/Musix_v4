@@ -22,7 +22,7 @@ import Icon from './components/Icon';
 import CoverImage from './components/CoverImage';
 
 import { PLAYLISTS, EQ_BANDS, EQ_PRESETS } from './constants';
-import { cleanSongName, hashStr, getCoverImg, formatTime } from './utils/cleaner';
+import { cleanSongName, hashStr, getCoverImg, formatTime, formatCount } from './utils/cleaner';
 import kv from './utils/storage';
 import {
   fetchTracksApi,
@@ -30,7 +30,8 @@ import {
   deleteTrackApi,
   fetchUserDataApi,
   syncUserDataApi,
-  deleteUserAccountApi
+  deleteUserAccountApi,
+  fetchAudiusTrendingApi
 } from './utils/api';
 
 const DEFAULT_CLERK_AUTH = {
@@ -95,7 +96,33 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
 
   // Tracks & Persistence
   const [tracks, setTracks] = useState([]);
+  const [externalTracks, setExternalTracks] = useState({});
+  const [audiusTrending, setAudiusTrending] = useState([]);
+  const [audiusGenre, setAudiusGenre] = useState('All');
+  const [audiusLoading, setAudiusLoading] = useState(false);
+  const [hideExplicit, setHideExplicit] = useState(() => {
+    try {
+      return localStorage.getItem('hide_explicit') === 'true';
+    } catch (e) {
+      return false;
+    }
+  });
   const [isInitialLoading, setIsInitialLoading] = useState(true);
+
+  const registerExternalTracks = useCallback((list) => {
+    if (!Array.isArray(list) || list.length === 0) return;
+    setExternalTracks((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      list.forEach((t) => {
+        if (t && t.id && next[t.id] !== t) {
+          next[t.id] = t;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, []);
   const [likedIds, setLikedIds] = useState(new Set());
   const [savedIds, setSavedIds] = useState(new Set());
   const [playlists, setPlaylists] = useState(() => {
@@ -270,14 +297,14 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
   const bufferAnchorRef = useRef({ ctxTime: 0, trackPos: 0, rate: 1 });
   const playbackSpeedRef = useRef(playbackSpeed);
 
-  // Normalized Tracks Map
+  // Normalized Tracks Map (merges external Audius catalog + user's MongoDB/local tracks)
   const tracksMap = useMemo(() => {
-    const map = {};
+    const map = { ...externalTracks };
     tracks.forEach((t) => {
       map[t.id] = t;
     });
     return map;
-  }, [tracks]);
+  }, [externalTracks, tracks]);
 
   const currentTrack = useMemo(() => {
     return currentTrackId ? tracksMap[currentTrackId] : null;
@@ -907,7 +934,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     };
   }, [randomAccent]);
 
-  // Check if a track is available offline
+  // Check if a track is available offline (supported for all saved/uploaded tracks)
   const isAvailable = useCallback(
     (t) => {
       if (!t) return false;
@@ -915,6 +942,29 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     },
     [savedIds]
   );
+
+  // Fetch Audius Trending tracks when online
+  useEffect(() => {
+    if (!isOnline || offlineMode) return;
+    const controller = new AbortController();
+    setAudiusLoading(true);
+    fetchAudiusTrendingApi({ genre: audiusGenre, limit: 20, signal: controller.signal })
+      .then((res) => {
+        let list = Array.isArray(res?.tracks) ? res.tracks : [];
+        if (hideExplicit) list = list.filter((t) => !t.explicit);
+        setAudiusTrending(list);
+        registerExternalTracks(list);
+      })
+      .catch((err) => {
+        if (err.name !== 'AbortError') {
+          console.warn('Audius trending fetch skipped:', err.message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setAudiusLoading(false);
+      });
+    return () => controller.abort();
+  }, [isOnline, offlineMode, audiusGenre, hideExplicit, registerExternalTracks]);
 
   // Initialize Audio Context on demand (with 5-band Equalizer chain)
   const initAudioContext = useCallback(() => {
@@ -1555,7 +1605,9 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
 
               let blob;
               if (offlineRec.data) {
-                blob = new Blob([offlineRec.data]);
+                blob = new Blob([offlineRec.data], {
+                  type: offlineRec.mimeType || 'audio/mpeg'
+                });
               } else {
                 // Convert legacy Float32 PCM channels to a standard 16-bit WAV Blob for reliable native <audio> playback
                 const numCh = offlineRec.channels.length;
@@ -1743,10 +1795,12 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
         streamAudioRef.current.preservesPitch = true;
         streamAudioRef.current.play().catch((e) => console.warn('Stream play err:', e));
 
-        // Background fetch buffer for waveform
-        getAudioBuffer(target).then((buf) => {
-          if (buf && buf.duration) setDuration(buf.duration);
-        });
+        // Background fetch buffer for waveform (skip for remote Audius streams — uses fallback waveform)
+        if (target.source !== 'audius') {
+          getAudioBuffer(target).then((buf) => {
+            if (buf && buf.duration) setDuration(buf.duration);
+          });
+        }
       }
 
       // Update MediaSession
@@ -1914,7 +1968,25 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       }
 
       let nextIndex = queue.indexOf(currentTrackId) + 1;
-      if (nextIndex >= queue.length) {
+      const isOfflineNow = offlineMode || !isOnline;
+      if (isOfflineNow && queue.length > 0) {
+        let hops = 0;
+        while (hops < queue.length) {
+          const idx = nextIndex % queue.length;
+          const candidate = tracksMap[queue[idx]];
+          if (candidate && isAvailable(candidate)) {
+            nextIndex = idx;
+            break;
+          }
+          nextIndex = idx + 1;
+          hops++;
+        }
+        if (hops >= queue.length) {
+          setIsPlaying(false);
+          showToast('No offline songs left in queue');
+          return;
+        }
+      } else if (nextIndex >= queue.length) {
         if (repeat === 1 || !auto) {
           nextIndex = 0;
         } else {
@@ -2505,21 +2577,29 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
 
       try {
         let arrayBuf = null;
+        let detectedMime = target.format ? `audio/${target.format}` : 'audio/mpeg';
         if (target.kind === 'up') {
           const r = await kv.get('up:' + id);
           if (r && r.data) arrayBuf = r.data.slice(0);
+          if (r && r.mimeType) detectedMime = r.mimeType;
         } else if (target.url) {
           const resp = await fetch(target.url);
           if (!resp.ok) throw new Error('Network response not ok');
+          const ct = resp.headers.get('content-type');
+          if (ct) detectedMime = ct.split(';')[0].trim();
           arrayBuf = await resp.arrayBuffer();
         }
         if (!arrayBuf) throw new Error('Audio download failed');
 
         await kv.set(scopedKey('saved:' + id), {
           data: arrayBuf,
-          mimeType: target.format ? `audio/${target.format}` : 'audio/mpeg',
+          mimeType: detectedMime,
           meta: target
         });
+
+        if (target.isExternal || target.source === 'audius') {
+          setTracks((prev) => (prev.some((t) => t.id === id) ? prev : [...prev, target]));
+        }
 
         setSavedIds((prev) => {
           const nextSet = new Set(prev);
@@ -2547,8 +2627,12 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
   // Remove Offline Track
   const handleRemoveOffline = useCallback(
     async (id) => {
+      const target = tracksMap[id];
       await kv.del(scopedKey('saved:' + id));
       await kv.del('saved:' + id);
+      if (target && (target.isExternal || target.source === 'audius')) {
+        setTracks((prev) => prev.filter((t) => t.id !== id));
+      }
       setSavedIds((prev) => {
         const nextSet = new Set(prev);
         nextSet.delete(id);
@@ -2563,7 +2647,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
       });
       showToast('Removed offline download');
     },
-    [scopedKey, isSignedIn, isOnline, markPendingSync, syncWithCloud, showToast]
+    [tracksMap, scopedKey, isSignedIn, isOnline, markPendingSync, syncWithCloud, showToast]
   );
 
   // Queue Next
@@ -2947,7 +3031,10 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
 
   // Filter tracks by category chip
   const filteredTracks = useMemo(() => {
-    let list = tracks.filter((t) => !effectiveOffline || isAvailable(t));
+    const allKnown = effectiveOffline || activeCategory === 'Downloads'
+      ? Object.values(tracksMap)
+      : tracks;
+    const list = allKnown.filter((t) => !effectiveOffline || isAvailable(t));
     if (!activeCategory || activeCategory === 'All') {
       return list;
     }
@@ -2957,7 +3044,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     return list.filter(
       (t) => ((t.category || t.tag) || '').toLowerCase() === activeCategory.toLowerCase()
     );
-  }, [tracks, effectiveOffline, isAvailable, activeCategory]);
+  }, [tracks, tracksMap, effectiveOffline, isAvailable, activeCategory]);
 
   // Keyboard Shortcuts
   useEffect(() => {
@@ -3314,22 +3401,22 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                   <div className="kpi-grid">
                     <div className="kpi-tile">
                       <div className="kpi-title">Total Songs</div>
-                      <div className="kpi-value">{tracks.length}</div>
-                      <div className="kpi-sub">Cloud Library</div>
+                      <div className="kpi-value">{isOnline && !offlineMode ? '1M+' : formatCount(tracks.length)}</div>
+                      <div className="kpi-sub">Streaming &amp; Library</div>
                     </div>
                     <div className="kpi-tile">
-                      <div className="kpi-title">Playlists</div>
-                      <div className="kpi-value">{isSignedIn || playlists.length > 0 ? playlists.length : 0}</div>
-                      <div className="kpi-sub">{isSignedIn ? 'Personal' : 'Sign in to save'}</div>
+                      <div className="kpi-title">Artists</div>
+                      <div className="kpi-value">250K+</div>
+                      <div className="kpi-sub">Global Creators</div>
                     </div>
                     <div className="kpi-tile">
                       <div className="kpi-title">Liked</div>
-                      <div className="kpi-value">{isSignedIn || likedIds.size > 0 ? likedIds.size : 0}</div>
+                      <div className="kpi-value">{formatCount(isSignedIn || likedIds.size > 0 ? likedIds.size : 0)}</div>
                       <div className="kpi-sub">{isSignedIn ? 'Favorites' : 'Sign in to save'}</div>
                     </div>
                     <div className="kpi-tile">
                       <div className="kpi-title">Saved Offline</div>
-                      <div className="kpi-value">{isSignedIn || savedIds.size > 0 ? savedIds.size : 0}</div>
+                      <div className="kpi-value">{formatCount(isSignedIn || savedIds.size > 0 ? savedIds.size : 0)}</div>
                       <div className="kpi-sub">Device Cache</div>
                     </div>
                   </div>
@@ -3548,6 +3635,51 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                     onPlayTrack={(id, ids) => playTrack(id, ids)}
                   />
 
+                  {/* Trending Now (Full-Length Streaming) */}
+                  {isOnline && !offlineMode && (
+                    <>
+                      <div className="section-header" style={{ marginTop: 'var(--space-lg)' }}>
+                        <div className="section-header-left">
+                          <span className="eyebrow">Discover • Full-Length</span>
+                          <h2>Trending Now ({formatCount(audiusTrending.length)})</h2>
+                          <p className="section-desc">Stream full-length tracks across genres.</p>
+                        </div>
+                        <button
+                          type="button"
+                          className="section-link"
+                          onClick={() => setActiveView('search')}
+                        >
+                          Search →
+                        </button>
+                      </div>
+                      <div className="chips" style={{ marginBottom: '14px' }}>
+                        {['All', 'Electronic', 'Hip-Hop/Rap', 'Lo-Fi', 'Pop', 'Rock', 'R&B/Soul'].map((g) => (
+                          <button
+                            key={g}
+                            type="button"
+                            className={`chip ${audiusGenre === g ? 'on' : ''}`}
+                            aria-pressed={audiusGenre === g}
+                            onClick={() => setAudiusGenre(g)}
+                          >
+                            {g}
+                          </button>
+                        ))}
+                      </div>
+                      {audiusLoading && audiusTrending.length === 0 ? (
+                        <div className="car" style={{ marginBottom: 'var(--space-lg)' }}>
+                          {[0, 1, 2, 3].map((i) => (
+                            <div key={i} className="skeleton skeleton-card" />
+                          ))}
+                        </div>
+                      ) : (
+                        <AlbumCarousel
+                          tracks={audiusTrending}
+                          onPlayTrack={(id, ids) => playTrack(id, ids)}
+                        />
+                      )}
+                    </>
+                  )}
+
                   <div className="list plr" style={{ marginTop: 'var(--space-md)' }}>
                     {PLAYLISTS.map((p, idx) => {
                       const genreTracks = tracks.filter((t) =>
@@ -3609,10 +3741,13 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
               currentTrackId={currentTrackId}
               isAvailable={isAvailable}
               offline={effectiveOffline}
+              isOnline={isOnline}
+              hideExplicit={hideExplicit}
               queryOverride={globalSearchQuery}
               onQueryChange={setGlobalSearchQuery}
               onPlayTrack={(id, ids) => playTrack(id, ids)}
               onOpenOptions={(id) => setOptionsTrackId(id)}
+              onRegisterExternalTracks={registerExternalTracks}
             />
           )}
 
@@ -3663,6 +3798,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
               crossfadeSeconds={crossfadeSeconds}
               playbackSpeed={playbackSpeed}
               keepPlaybackSpeed={keepPlaybackSpeed}
+              hideExplicit={hideExplicit}
               isOnline={isOnline}
               canInstall={Boolean(installPromptEvent)}
               isInstalled={isAppInstalled}
@@ -3680,6 +3816,16 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
               onToggleTheme={() => {
                 const next = theme === 'light' ? 'dark' : 'light';
                 setTheme(next);
+              }}
+              onToggleHideExplicit={() => {
+                setHideExplicit((prev) => {
+                  const next = !prev;
+                  try {
+                    localStorage.setItem('hide_explicit', String(next));
+                  } catch (e) { }
+                  showToast(next ? 'Explicit tracks hidden' : 'Explicit tracks shown');
+                  return next;
+                });
               }}
               onChangeAccentColor={(color) => {
                 setRandomAccent(false);
@@ -3747,7 +3893,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
             <div className="footer-meta">
               <span>{isOnline ? 'Online' : 'Offline Mode'}</span>
               <span>•</span>
-              <span>{tracks.length} songs</span>
+              <span>{isOnline && !offlineMode ? '1M+ songs' : `${formatCount(tracks.length)} songs`}</span>
             </div>
           </footer>
         </main>
@@ -3910,7 +4056,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
 
       {/* Fullscreen Drag & Drop Overlay */}
       <div className={`drop ${isDragOver ? 'show' : ''}`}>
-        Drop audio files to upload to Cloudinary &amp; MongoDB
+        Drop audio files to upload to your library
       </div>
     </div>
   );

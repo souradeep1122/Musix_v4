@@ -24,6 +24,7 @@ export default function SettingsView({
   crossfadeSeconds = 0,
   playbackSpeed = 1,
   keepPlaybackSpeed = false,
+  hideExplicit = false,
   isOnline = true,
   canInstall = false,
   isInstalled = false,
@@ -34,6 +35,7 @@ export default function SettingsView({
   hasPendingSync = false,
   onToggleOffline,
   onToggleTheme,
+  onToggleHideExplicit,
   onChangeAccentColor,
   onToggleRandomAccent,
   onOpenUpload,
@@ -259,6 +261,24 @@ export default function SettingsView({
         />
       </div>
 
+      {/* Hide Explicit Songs */}
+      {onToggleHideExplicit && (
+        <div className="set">
+          <div>
+            <b>Hide explicit songs</b>
+            <span>Filter out tracks marked explicit (E) from search and discovery.</span>
+          </div>
+          <button
+            type="button"
+            className={`sw ${hideExplicit ? 'on' : ''}`}
+            role="switch"
+            aria-checked={hideExplicit}
+            onClick={onToggleHideExplicit}
+            aria-label="Hide explicit songs"
+          />
+        </div>
+      )}
+
       {/* Secondary Accent Color */}
       <div className="set" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '12px' }}>
         <div>
@@ -470,7 +490,7 @@ export default function SettingsView({
       )}
 
       <p className="empty">
-        Songs are fetched directly from MongoDB Atlas and streamed via Cloudinary.
+        Stream online or save your favorite songs for offline listening.
       </p>
     </div>
   );

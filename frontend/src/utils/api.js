@@ -82,5 +82,55 @@ export async function deleteUserAccountApi(token) {
     method: 'DELETE',
     headers: authHeaders(token)
   });
-  return await handleJsonResponse(response, 'Failed to delete account');
+  return await handleJsonResponse(response, 'Delete failed');
+}
+
+function resolveAudiusStreamUrls(track) {
+  if (!track) return track;
+  const fixUrl = (u) => (u && u.startsWith('/') && API_BASE ? `${API_BASE}${u}` : u);
+  return {
+    ...track,
+    url: fixUrl(track.url),
+    previewUrl: fixUrl(track.previewUrl)
+  };
+}
+
+export async function searchAudiusApi({ q, type = 'track', limit = 20, offset = 0, signal } = {}) {
+  const params = new URLSearchParams({
+    q: String(q || ''),
+    type,
+    limit: String(limit),
+    offset: String(offset)
+  });
+  const response = await fetch(`${API_BASE}/api/audius/search?${params.toString()}`, { signal });
+  const data = await handleJsonResponse(response, 'Audius search failed');
+  if (type === 'track' && Array.isArray(data.results)) {
+    data.results = data.results.map(resolveAudiusStreamUrls);
+  }
+  return data;
+}
+
+export async function fetchAudiusTrendingApi({ genre = '', limit = 20, offset = 0, time = 'week', signal } = {}) {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+    time
+  });
+  if (genre && genre !== 'All') params.set('genre', genre);
+  const response = await fetch(`${API_BASE}/api/audius/trending?${params.toString()}`, { signal });
+  const data = await handleJsonResponse(response, 'Failed to fetch Audius trending');
+  if (Array.isArray(data.tracks)) {
+    data.tracks = data.tracks.map(resolveAudiusStreamUrls);
+  }
+  return data;
+}
+
+export async function fetchAudiusArtistTracksApi(artistId, { limit = 20, offset = 0, signal } = {}) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  const response = await fetch(`${API_BASE}/api/audius/artists/${encodeURIComponent(artistId)}/tracks?${params.toString()}`, { signal });
+  const data = await handleJsonResponse(response, 'Failed to fetch artist tracks');
+  if (Array.isArray(data.tracks)) {
+    data.tracks = data.tracks.map(resolveAudiusStreamUrls);
+  }
+  return data;
 }

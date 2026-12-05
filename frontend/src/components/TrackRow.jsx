@@ -35,7 +35,18 @@ export default function TrackRow({
       <CoverImage track={track} className="track-cover" />
 
       <div className="tx">
-        <div className="tt">{track.t || track.title}</div>
+        <div className="tt">
+          {track.t || track.title}
+          {track.explicit && (
+            <span
+              className="kbd"
+              title="Explicit"
+              style={{ marginLeft: '6px', fontSize: '0.65rem', padding: '1px 5px', verticalAlign: 'middle' }}
+            >
+              E
+            </span>
+          )}
+        </div>
         <div className="sub">
           {track.a || track.artist || 'Uploaded'}
           <span className="cat-pill">{categoryText}</span>

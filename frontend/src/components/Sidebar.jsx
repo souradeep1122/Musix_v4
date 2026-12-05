@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import Icon from './Icon';
 import { CATEGORIES } from '../constants';
+import { formatCount } from '../utils/cleaner';
 
 export default function Sidebar({
   activeView,
@@ -75,7 +76,7 @@ export default function Sidebar({
             onClick={() => handleCat(cat)}
           >
             <span>{cat}</span>
-            <span className="sidebar-count">{categoryCounts[cat] ?? 0}</span>
+            <span className="sidebar-count">{formatCount(categoryCounts[cat] ?? 0)}</span>
           </button>
         ))}
 

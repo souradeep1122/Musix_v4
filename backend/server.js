@@ -1,4 +1,6 @@
 const path = require('path');
+const crypto = require('crypto');
+const { Readable } = require('stream');
 require('dotenv').config({ path: path.join(__dirname, '.env'), override: true });
 const express = require('express');
 const multer = require('multer');
@@ -9,16 +11,42 @@ const { Webhook } = require('svix');
 const Mongo = require('./user');
 const UserData = require('./models/UserData');
 const MusicActivityLog = require('./models/MusicActivityLog');
+const {
+  APP_NAME,
+  getDiscoveryNodes,
+  nextNode,
+  audiusRequest,
+  normalizeTrack,
+  normalizeArtist,
+  normalizePlaylist,
+  logAudiusRequest
+} = require('./audius');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 const CLERK_CONFIGURED = Boolean(process.env.CLERK_SECRET_KEY && process.env.CLERK_PUBLISHABLE_KEY);
 
-// Universal CORS Middleware (supports local development and Netlify frontend)
+const ALLOWED_ORIGINS = new Set(
+  [
+    'https://notsportify.vercel.app',
+    'http://localhost:3000',
+    'http://localhost:3001',
+    ...(process.env.ALLOWED_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean)
+  ]
+);
+
+// Strict CORS Middleware (allows production Vercel, local dev, and configured ALLOWED_ORIGIN)
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Vary', 'Origin');
+  } else if (!origin) {
+    res.header('Access-Control-Allow-Origin', 'https://notsportify.vercel.app');
+  }
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, Range');
+  res.header('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
@@ -359,9 +387,284 @@ async function getAllTracks() {
   }
 }
 
-// Health check endpoint
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', server: 'Music Player Backend API', timestamp: new Date() });
+// Health & readiness endpoints
+app.get(['/health', '/api/health'], (req, res) => {
+  res.json({ status: 'ok', server: 'notspotify Backend API', timestamp: new Date() });
+});
+
+app.get('/api/ready', async (req, res) => {
+  try {
+    const nodes = await getDiscoveryNodes();
+    res.json({ status: 'ready', audiusNodes: nodes.length, timestamp: new Date() });
+  } catch (err) {
+    res.status(503).json({ status: 'degraded', message: 'Audius discovery nodes unreachable' });
+  }
+});
+
+// Per-visitor rate limiter & structured logger for /api/audius/*
+const audiusRateBuckets = new Map();
+function audiusRateLimit(req, res, next) {
+  req.requestId = crypto.randomUUID();
+  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxReq = 60;
+  const bucket = audiusRateBuckets.get(ip) || [];
+  const recent = bucket.filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxReq) {
+    logAudiusRequest({ req, status: 429, durationMs: 0, cache: 'none', level: 'warn', error: 'Rate limit exceeded' });
+    return res.status(429).json({ success: false, message: 'Too many requests. Please wait a moment and try again.' });
+  }
+  recent.push(now);
+  audiusRateBuckets.set(ip, recent);
+  if (audiusRateBuckets.size > 1000) {
+    const firstKey = audiusRateBuckets.keys().next().value;
+    if (firstKey) audiusRateBuckets.delete(firstKey);
+  }
+  next();
+}
+
+function validateIdParam(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+}
+
+function parseLimitOffset(req, defaultLimit = 20, maxLimit = 50) {
+  const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : defaultLimit;
+  const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
+  if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > maxLimit) {
+    return { error: `limit must be an integer between 1 and ${maxLimit}` };
+  }
+  if (!Number.isInteger(rawOffset) || rawOffset < 0 || rawOffset > 1000) {
+    return { error: 'offset must be an integer between 0 and 1000' };
+  }
+  return { limit: rawLimit, offset: rawOffset };
+}
+
+// GET /api/audius/search?q=&type=track|user|playlist&limit=&offset=
+app.get('/api/audius/search', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const q = String(req.query.q || '').trim();
+  const type = String(req.query.type || 'track').toLowerCase();
+  if (!q || q.length > 120) {
+    logAudiusRequest({ req, status: 400, durationMs: Date.now() - start, level: 'warn', error: 'Invalid query' });
+    return res.status(400).json({ success: false, message: 'Search query (q) must be 1 to 120 characters.' });
+  }
+  if (!['track', 'user', 'playlist'].includes(type)) {
+    logAudiusRequest({ req, status: 400, durationMs: Date.now() - start, level: 'warn', error: 'Invalid type' });
+    return res.status(400).json({ success: false, message: 'type must be track, user, or playlist.' });
+  }
+  const paging = parseLimitOffset(req, 20, 50);
+  if (paging.error) {
+    logAudiusRequest({ req, status: 400, durationMs: Date.now() - start, level: 'warn', error: paging.error });
+    return res.status(400).json({ success: false, message: paging.error });
+  }
+
+  try {
+    const endpoint = type === 'track' ? '/v1/tracks/search' : type === 'user' ? '/v1/users/search' : '/v1/playlists/search';
+    const { data, cache } = await audiusRequest(
+      `${endpoint}?query=${encodeURIComponent(q)}&limit=${paging.limit}&offset=${paging.offset}`,
+      { ttlMs: 5 * 60 * 1000 }
+    );
+    const items = Array.isArray(data?.data) ? data.data : [];
+    const results =
+      type === 'track'
+        ? items.map(normalizeTrack).filter(Boolean)
+        : type === 'user'
+          ? items.map(normalizeArtist).filter(Boolean)
+          : items.map(normalizePlaylist).filter(Boolean);
+
+    logAudiusRequest({ req, status: 200, durationMs: Date.now() - start, cache });
+    return res.json({ success: true, type, count: results.length, results });
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    return res.status(status).json({ success: false, message: err.message || 'Search failed' });
+  }
+});
+
+// GET /api/audius/trending?genre=&limit=&offset=&time=
+app.get('/api/audius/trending', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const genre = String(req.query.genre || '').trim();
+  const time = String(req.query.time || 'week').toLowerCase();
+  if (genre.length > 60) {
+    return res.status(400).json({ success: false, message: 'genre is too long' });
+  }
+  if (!['week', 'month', 'year', 'allTime'].includes(req.query.time ? String(req.query.time) : 'week')) {
+    return res.status(400).json({ success: false, message: 'time must be week, month, year, or allTime' });
+  }
+  const paging = parseLimitOffset(req, 20, 50);
+  if (paging.error) {
+    return res.status(400).json({ success: false, message: paging.error });
+  }
+
+  try {
+    const genreParam = genre ? `&genre=${encodeURIComponent(genre)}` : '';
+    const timeParam = req.query.time ? `&time=${encodeURIComponent(String(req.query.time))}` : '&time=week';
+    const { data, cache } = await audiusRequest(
+      `/v1/tracks/trending?limit=${paging.limit}&offset=${paging.offset}${genreParam}${timeParam}`,
+      { ttlMs: 10 * 60 * 1000 }
+    );
+    const tracks = (Array.isArray(data?.data) ? data.data : []).map(normalizeTrack).filter(Boolean);
+    logAudiusRequest({ req, status: 200, durationMs: Date.now() - start, cache });
+    return res.json({ success: true, count: tracks.length, tracks });
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    return res.status(status).json({ success: false, message: err.message || 'Trending fetch failed' });
+  }
+});
+
+// GET /api/audius/tracks/:id
+app.get('/api/audius/tracks/:id', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const { id } = req.params;
+  if (!validateIdParam(id)) {
+    return res.status(400).json({ success: false, message: 'Invalid track ID' });
+  }
+  try {
+    const { data, cache } = await audiusRequest(`/v1/tracks/${encodeURIComponent(id)}`, { ttlMs: 30 * 60 * 1000 });
+    const track = normalizeTrack(data?.data);
+    if (!track) return res.status(404).json({ success: false, message: 'Track not found' });
+    logAudiusRequest({ req, status: 200, durationMs: Date.now() - start, cache });
+    return res.json({ success: true, track });
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    return res.status(status).json({ success: false, message: err.message || 'Track lookup failed' });
+  }
+});
+
+// GET /api/audius/tracks/:id/stream (proxies audio stream with Range support)
+app.get('/api/audius/tracks/:id/stream', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const { id } = req.params;
+  if (!validateIdParam(id)) {
+    return res.status(400).json({ success: false, message: 'Invalid track ID' });
+  }
+  try {
+    const nodes = await getDiscoveryNodes();
+    const apiKey = process.env.AUDIUS_API_KEY;
+    const headers = {};
+    if (req.headers.range) headers.Range = req.headers.range;
+    if (apiKey) headers['x-api-key'] = apiKey;
+
+    let upstream = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const base = nextNode(nodes);
+      const streamUrl = `${base}/v1/tracks/${encodeURIComponent(id)}/stream?app_name=${encodeURIComponent(APP_NAME)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const resp = await fetch(streamUrl, { headers, redirect: 'follow', signal: controller.signal });
+        clearTimeout(timer);
+        if (resp.ok || resp.status === 206) {
+          upstream = resp;
+          break;
+        }
+      } catch (e) {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!upstream || !upstream.body) {
+      logAudiusRequest({ req, status: 502, durationMs: Date.now() - start, level: 'error', error: 'Stream unavailable' });
+      return res.status(502).json({ success: false, message: 'Audio stream unavailable' });
+    }
+
+    res.status(upstream.status);
+    ['content-type', 'content-length', 'content-range', 'accept-ranges'].forEach((h) => {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    });
+    res.setHeader('Cache-Control', 'no-store');
+
+    logAudiusRequest({ req, status: upstream.status, durationMs: Date.now() - start, cache: 'none' });
+    Readable.fromWeb(upstream.body).pipe(res);
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    if (!res.headersSent) {
+      return res.status(status).json({ success: false, message: 'Stream error' });
+    }
+  }
+});
+
+// GET /api/audius/artists/:id and /api/audius/artists/:id/tracks
+app.get('/api/audius/artists/:id', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const { id } = req.params;
+  if (!validateIdParam(id)) return res.status(400).json({ success: false, message: 'Invalid artist ID' });
+  try {
+    const { data, cache } = await audiusRequest(`/v1/users/${encodeURIComponent(id)}`, { ttlMs: 30 * 60 * 1000 });
+    const artist = normalizeArtist(data?.data);
+    if (!artist) return res.status(404).json({ success: false, message: 'Artist not found' });
+    logAudiusRequest({ req, status: 200, durationMs: Date.now() - start, cache });
+    return res.json({ success: true, artist });
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/audius/artists/:id/tracks', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const { id } = req.params;
+  if (!validateIdParam(id)) return res.status(400).json({ success: false, message: 'Invalid artist ID' });
+  const paging = parseLimitOffset(req, 20, 50);
+  if (paging.error) return res.status(400).json({ success: false, message: paging.error });
+  try {
+    const { data, cache } = await audiusRequest(
+      `/v1/users/${encodeURIComponent(id)}/tracks?limit=${paging.limit}&offset=${paging.offset}`,
+      { ttlMs: 15 * 60 * 1000 }
+    );
+    const tracks = (Array.isArray(data?.data) ? data.data : []).map(normalizeTrack).filter(Boolean);
+    logAudiusRequest({ req, status: 200, durationMs: Date.now() - start, cache });
+    return res.json({ success: true, count: tracks.length, tracks });
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+// GET /api/audius/playlists/trending and /api/audius/playlists/:id
+app.get('/api/audius/playlists/trending', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const paging = parseLimitOffset(req, 12, 30);
+  if (paging.error) return res.status(400).json({ success: false, message: paging.error });
+  try {
+    const { data, cache } = await audiusRequest(
+      `/v1/playlists/trending?limit=${paging.limit}&offset=${paging.offset}`,
+      { ttlMs: 15 * 60 * 1000 }
+    );
+    const playlists = (Array.isArray(data?.data) ? data.data : []).map(normalizePlaylist).filter(Boolean);
+    logAudiusRequest({ req, status: 200, durationMs: Date.now() - start, cache });
+    return res.json({ success: true, count: playlists.length, playlists });
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/audius/playlists/:id', audiusRateLimit, async (req, res) => {
+  const start = Date.now();
+  const { id } = req.params;
+  if (!validateIdParam(id)) return res.status(400).json({ success: false, message: 'Invalid playlist ID' });
+  try {
+    const { data, cache } = await audiusRequest(`/v1/playlists/${encodeURIComponent(id)}`, { ttlMs: 15 * 60 * 1000 });
+    const raw = Array.isArray(data?.data) ? data.data[0] : data?.data;
+    const playlist = normalizePlaylist(raw);
+    if (!playlist) return res.status(404).json({ success: false, message: 'Playlist not found' });
+    logAudiusRequest({ req, status: 200, durationMs: Date.now() - start, cache });
+    return res.json({ success: true, playlist });
+  } catch (err) {
+    const status = err.status || 502;
+    logAudiusRequest({ req, status, durationMs: Date.now() - start, level: 'error', error: err.message });
+    return res.status(status).json({ success: false, message: err.message });
+  }
 });
 
 // GET /api/tracks: public route so guests can browse and play songs

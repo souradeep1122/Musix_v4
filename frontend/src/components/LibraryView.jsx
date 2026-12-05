@@ -88,8 +88,12 @@ export default function LibraryView({
     }
   }, [selectedPlaylistId, selectedPlaylist]);
 
-  const offlineTracks = tracks.filter((t) => isAvailable(t));
-  const likedTracks = tracks.filter((t) => likedSet.has(t.id));
+  const allKnownTracks = useMemo(
+    () => (tracksMap ? Object.values(tracksMap) : tracks),
+    [tracksMap, tracks]
+  );
+  const offlineTracks = allKnownTracks.filter((t) => isAvailable(t));
+  const likedTracks = allKnownTracks.filter((t) => likedSet.has(t.id));
 
   const offlineIds = offlineTracks.map((t) => t.id);
   const likedIds = likedTracks.map((t) => t.id);
@@ -395,7 +399,7 @@ export default function LibraryView({
         <div className="section-header-left">
           <span className="eyebrow">01  Upload</span>
           <h2>Add to your library</h2>
-          <p className="section-desc">Upload MP3, WAV, M4A or other audio files to Cloud &amp; MongoDB.</p>
+          <p className="section-desc">Upload MP3, WAV, M4A or other audio files to your library.</p>
         </div>
       </div>
       <button

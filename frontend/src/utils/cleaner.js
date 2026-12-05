@@ -110,3 +110,16 @@ export function formatDurationSummary(totalSeconds) {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+export function formatCount(value) {
+  const n = Number(value) || 0;
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${m % 1 === 0 ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (n >= 1_000) {
+    const k = n / 1_000;
+    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, '')}K`;
+  }
+  return String(n);
+}
+
