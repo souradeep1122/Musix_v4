@@ -31,8 +31,19 @@ import {
   fetchUserDataApi,
   syncUserDataApi,
   deleteUserAccountApi,
-  fetchAudiusTrendingApi
+  fetchAudiusTrendingApi,
+  searchAudiusApi
 } from './utils/api';
+
+const CATEGORY_PAGE_SIZE = 25;
+const CATEGORY_FETCH_QUERIES = {
+  Bollywood: 'bollywood hindi',
+  Romantic: 'romantic love songs',
+  Chill: 'chill lofi beats',
+  Pop: 'pop hits',
+  Workout: 'workout gym energy',
+  Focus: 'focus instrumental study'
+};
 
 const DEFAULT_CLERK_AUTH = {
   isLoaded: true,
@@ -3029,22 +3040,119 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
 
   const effectiveOffline = offlineMode || !isOnline;
 
+  const [categoryExtraTracks, setCategoryExtraTracks] = useState({});
+  const [categoryOffsets, setCategoryOffsets] = useState({});
+  const [categoryHasMore, setCategoryHasMore] = useState({});
+  const [categoryLoading, setCategoryLoading] = useState({});
+  const categoryLoadingRef = useRef({});
+
+  const fetchMoreForCategory = useCallback(
+    async (cat) => {
+      if (!cat || cat === 'Downloads' || effectiveOffline) return;
+      if (categoryLoadingRef.current[cat]) return;
+      categoryLoadingRef.current[cat] = true;
+      setCategoryLoading((prev) => ({ ...prev, [cat]: true }));
+      const offset = categoryOffsets[cat] ?? 0;
+
+      try {
+        let rawList = [];
+        if (cat === 'All') {
+          const res = await fetchAudiusTrendingApi({
+            limit: CATEGORY_PAGE_SIZE,
+            offset
+          });
+          rawList = Array.isArray(res?.tracks) ? res.tracks : [];
+        } else {
+          const q = CATEGORY_FETCH_QUERIES[cat] || cat;
+          const res = await searchAudiusApi({
+            q,
+            type: 'track',
+            limit: CATEGORY_PAGE_SIZE,
+            offset
+          });
+          rawList = Array.isArray(res?.results) ? res.results : [];
+        }
+
+        let list = hideExplicit ? rawList.filter((t) => !t.explicit) : rawList;
+        if (cat !== 'All') {
+          list = list.map((t) => ({ ...t, category: t.category || cat, tag: t.tag || cat }));
+        }
+
+        if (list.length > 0) {
+          registerExternalTracks(list);
+          setCategoryExtraTracks((prev) => {
+            const existing = prev[cat] || [];
+            const seen = new Set(existing.map((x) => x.id));
+            const uniqueNew = list.filter((x) => x && x.id && !seen.has(x.id));
+            return { ...prev, [cat]: [...existing, ...uniqueNew] };
+          });
+        }
+
+        setCategoryOffsets((prev) => ({ ...prev, [cat]: offset + rawList.length }));
+        setCategoryHasMore((prev) => ({ ...prev, [cat]: rawList.length >= CATEGORY_PAGE_SIZE }));
+      } catch (err) {
+        console.warn(`Category "${cat}" fetch failed:`, err.message);
+      } finally {
+        categoryLoadingRef.current[cat] = false;
+        setCategoryLoading((prev) => ({ ...prev, [cat]: false }));
+      }
+    },
+    [effectiveOffline, categoryOffsets, hideExplicit, registerExternalTracks]
+  );
+
+  // Auto-fetch 25 songs for the selected filter when local matches < 25
+  useEffect(() => {
+    if (effectiveOffline || isInitialLoading) return;
+    const cat = activeCategory || 'All';
+    if (cat === 'Downloads') return;
+    if (categoryOffsets[cat] !== undefined) return;
+
+    const localCount =
+      cat === 'All'
+        ? tracks.length
+        : tracks.filter(
+            (t) => ((t.category || t.tag) || '').toLowerCase() === cat.toLowerCase()
+          ).length;
+
+    if (localCount < CATEGORY_PAGE_SIZE) {
+      fetchMoreForCategory(cat);
+    }
+  }, [activeCategory, effectiveOffline, isInitialLoading, tracks, categoryOffsets, fetchMoreForCategory]);
+
   // Filter tracks by category chip
   const filteredTracks = useMemo(() => {
-    const allKnown = effectiveOffline || activeCategory === 'Downloads'
+    const cat = activeCategory || 'All';
+    const allKnown = effectiveOffline || cat === 'Downloads'
       ? Object.values(tracksMap)
       : tracks;
     const list = allKnown.filter((t) => !effectiveOffline || isAvailable(t));
-    if (!activeCategory || activeCategory === 'All') {
-      return list;
-    }
-    if (activeCategory === 'Downloads') {
+
+    if (cat === 'Downloads') {
       return list.filter(isAvailable);
     }
-    return list.filter(
-      (t) => ((t.category || t.tag) || '').toLowerCase() === activeCategory.toLowerCase()
-    );
-  }, [tracks, tracksMap, effectiveOffline, isAvailable, activeCategory]);
+
+    const localMatched =
+      cat === 'All'
+        ? list
+        : list.filter(
+            (t) => ((t.category || t.tag) || '').toLowerCase() === cat.toLowerCase()
+          );
+
+    if (effectiveOffline) return localMatched;
+
+    const extras = categoryExtraTracks[cat] || [];
+    if (extras.length === 0) return localMatched;
+
+    const seen = new Set(localMatched.map((t) => t.id));
+    const merged = [...localMatched];
+    for (const t of extras) {
+      if (t && t.id && !seen.has(t.id)) {
+        seen.add(t.id);
+        merged.push(t);
+      }
+    }
+    return merged;
+  }, [tracks, tracksMap, effectiveOffline, isAvailable, activeCategory, categoryExtraTracks]);
 
   // Keyboard Shortcuts
   useEffect(() => {
@@ -3136,6 +3244,49 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
     return found ? found.label : 'Flat';
   }, [eqState.preset]);
 
+  const offlineAvailableTracks = useMemo(() => {
+    const seen = new Set();
+    return Object.values(tracksMap).filter((t) => {
+      if (!t || !t.id || seen.has(t.id)) return false;
+      seen.add(t.id);
+      return isAvailable(t);
+    });
+  }, [tracksMap, isAvailable]);
+
+  const offlineArtistCount = useMemo(() => {
+    const set = new Set();
+    offlineAvailableTracks.forEach((t) => {
+      const name = (t.a || t.artist || '').trim().toLowerCase();
+      if (name && name !== 'uploaded' && name !== 'unknown artist') {
+        set.add(name);
+      }
+    });
+    return set.size;
+  }, [offlineAvailableTracks]);
+
+  const sidebarCategoryCounts = useMemo(() => {
+    if (!effectiveOffline) {
+      return {
+        All: '1M+',
+        Bollywood: '180K+',
+        Romantic: '95K+',
+        Chill: '220K+',
+        Pop: '310K+',
+        Workout: '85K+',
+        Focus: '140K+',
+        Downloads: savedIds.size
+      };
+    }
+    return offlineAvailableTracks.reduce(
+      (acc, t) => {
+        const cat = (t.category || t.tag || '').trim();
+        if (cat) acc[cat] = (acc[cat] || 0) + 1;
+        return acc;
+      },
+      { All: offlineAvailableTracks.length, Downloads: savedIds.size }
+    );
+  }, [effectiveOffline, offlineAvailableTracks, savedIds.size]);
+
   const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
 
   const recentlyPlayedTracks = useMemo(() => {
@@ -3203,14 +3354,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
             window.scrollTo(0, 0);
           }}
           isOnline={isOnline}
-          categoryCounts={tracks.reduce(
-            (acc, t) => {
-              const cat = (t.category || t.tag || '').trim();
-              if (cat) acc[cat] = (acc[cat] || 0) + 1;
-              return acc;
-            },
-            { All: tracks.length, Downloads: savedIds.size }
-          )}
+          categoryCounts={sidebarCategoryCounts}
         />
 
         <main id="main">
@@ -3340,74 +3484,74 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                         >
                           <Icon name="shuf" size={18} /> Shuffle all
                         </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          onClick={() => {
-                            if (!requireSignIn('upload music', () => {
+                        {isSignedIn && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={() => {
                               setUploadModalFile(null);
                               setUploadModalOpen(true);
-                            })) return;
-                            setUploadModalFile(null);
-                            setUploadModalOpen(true);
-                          }}
-                        >
-                          <Icon name="up" size={18} /> Upload
-                        </button>
+                            }}
+                          >
+                            <Icon name="up" size={18} /> Upload
+                          </button>
+                        )}
                       </div>
                     </div>
                   </section>
 
-                  {/* 2. Drop zone */}
-                  <div
-                    className="drop-card"
-                    style={{ cursor: 'pointer', marginBottom: 'var(--space-lg)' }}
-                    onClick={() => {
-                      if (!requireSignIn('upload music', () => {
+                  {/* 2. Drop zone (signed-in users only) */}
+                  {isSignedIn && (
+                    <div
+                      className="drop-card"
+                      style={{ cursor: 'pointer', marginBottom: 'var(--space-lg)' }}
+                      onClick={() => {
                         setUploadModalFile(null);
                         setUploadModalOpen(true);
-                      })) return;
-                      setUploadModalFile(null);
-                      setUploadModalOpen(true);
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        if (!requireSignIn('upload music', () => {
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
                           setUploadModalFile(null);
                           setUploadModalOpen(true);
-                        })) return;
-                        setUploadModalFile(null);
-                        setUploadModalOpen(true);
-                      }
-                    }}
-                  >
-                    <div className="drop-card-title">Drop a song</div>
-                    <div className="format-chips">
-                      <span className="chip">MP3</span>
-                      <span className="chip">WAV</span>
-                      <span className="chip">M4A</span>
-                      <span className="chip">OGG</span>
-                      <span className="chip">FLAC</span>
+                        }
+                      }}
+                    >
+                      <div className="drop-card-title">Drop a song</div>
+                      <div className="format-chips">
+                        <span className="chip">MP3</span>
+                        <span className="chip">WAV</span>
+                        <span className="chip">M4A</span>
+                        <span className="chip">OGG</span>
+                        <span className="chip">FLAC</span>
+                      </div>
+                      <button type="button" className="btn btn-accent">
+                        <Icon name="up" size={18} /> Choose file
+                      </button>
                     </div>
-                    <button type="button" className="btn btn-accent">
-                      <Icon name="up" size={18} /> Choose file
-                    </button>
-                  </div>
+                  )}
 
                   {/* 3. Stat tiles */}
                   <div className="kpi-grid">
                     <div className="kpi-tile">
                       <div className="kpi-title">Total Songs</div>
-                      <div className="kpi-value">{isOnline && !offlineMode ? '1M+' : formatCount(tracks.length)}</div>
-                      <div className="kpi-sub">Streaming &amp; Library</div>
+                      <div className="kpi-value">
+                        {!effectiveOffline ? '1M+' : formatCount(offlineAvailableTracks.length)}
+                      </div>
+                      <div className="kpi-sub">
+                        {!effectiveOffline ? 'Streaming & Library' : 'Available Offline'}
+                      </div>
                     </div>
                     <div className="kpi-tile">
                       <div className="kpi-title">Artists</div>
-                      <div className="kpi-value">250K+</div>
-                      <div className="kpi-sub">Global Creators</div>
+                      <div className="kpi-value">
+                        {!effectiveOffline ? '250K+' : formatCount(offlineArtistCount)}
+                      </div>
+                      <div className="kpi-sub">
+                        {!effectiveOffline ? 'Global Creators' : 'Offline Library'}
+                      </div>
                     </div>
                     <div className="kpi-tile">
                       <div className="kpi-title">Liked</div>
@@ -3580,6 +3724,7 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                     tracks={tracks}
                     offline={offlineMode}
                     isAvailable={isAvailable}
+                    isSignedIn={isSignedIn}
                     onPlayPlaylist={(ids) => playTrack(ids[0], ids)}
                     onLikeAll={(ids) => {
                       if (!requireSignIn('save liked songs')) return;
@@ -3716,19 +3861,49 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
                   <div className="section-header">
                     <div className="section-header-left">
                       <span className="eyebrow">05  Your library</span>
-                      <h2>All tracks ({filteredTracks.length})</h2>
-                      <p className="section-desc">Your complete music collection ready to stream.</p>
+                      <h2>
+                        {activeCategory === 'All'
+                          ? 'All tracks'
+                          : activeCategory === 'Downloads'
+                            ? 'Saved offline'
+                            : `${activeCategory} tracks`}{' '}
+                        ({filteredTracks.length})
+                      </h2>
+                      <p className="section-desc">
+                        {activeCategory === 'All'
+                          ? 'Your complete music collection ready to stream.'
+                          : activeCategory === 'Downloads'
+                            ? 'Songs saved on this device for offline playback.'
+                            : `Curated ${activeCategory} songs ready to stream.`}
+                      </p>
                     </div>
                   </div>
-                  <TrackList
-                    tracks={filteredTracks}
-                    currentTrackId={currentTrackId}
-                    isAvailable={isAvailable}
-                    onPlayTrack={(id, ids) => playTrack(id, ids)}
-                    onOpenOptions={(id) => setOptionsTrackId(id)}
-                    showRanks={true}
-                    allowExpand={true}
-                  />
+                  {categoryLoading[activeCategory] && filteredTracks.length === 0 ? (
+                    <div className="list">
+                      {[0, 1, 2, 3, 4].map((i) => (
+                        <div key={i} className="skeleton skeleton-row" />
+                      ))}
+                    </div>
+                  ) : (
+                    <TrackList
+                      tracks={filteredTracks}
+                      currentTrackId={currentTrackId}
+                      isAvailable={isAvailable}
+                      onPlayTrack={(id, ids) => playTrack(id, ids)}
+                      onOpenOptions={(id) => setOptionsTrackId(id)}
+                      showRanks={true}
+                      allowExpand={true}
+                      pageSize={CATEGORY_PAGE_SIZE}
+                      resetKey={activeCategory}
+                      hasMore={
+                        !effectiveOffline &&
+                        activeCategory !== 'Downloads' &&
+                        (categoryHasMore[activeCategory] ?? true)
+                      }
+                      isLoadingMore={Boolean(categoryLoading[activeCategory])}
+                      onViewMore={() => fetchMoreForCategory(activeCategory)}
+                    />
+                  )}
                 </>
               )}
             </div>
@@ -3893,7 +4068,9 @@ export default function App({ clerkConfigured = false, clerkAuth = DEFAULT_CLERK
             <div className="footer-meta">
               <span>{isOnline ? 'Online' : 'Offline Mode'}</span>
               <span>•</span>
-              <span>{isOnline && !offlineMode ? '1M+ songs' : `${formatCount(tracks.length)} songs`}</span>
+              <span>
+                {!effectiveOffline ? '1M+ songs' : `${formatCount(offlineAvailableTracks.length)} songs`}
+              </span>
             </div>
           </footer>
         </main>

@@ -76,7 +76,11 @@ export default function Sidebar({
             onClick={() => handleCat(cat)}
           >
             <span>{cat}</span>
-            <span className="sidebar-count">{formatCount(categoryCounts[cat] ?? 0)}</span>
+            <span className="sidebar-count">
+              {typeof categoryCounts[cat] === 'string'
+                ? categoryCounts[cat]
+                : formatCount(categoryCounts[cat] ?? 0)}
+            </span>
           </button>
         ))}
 

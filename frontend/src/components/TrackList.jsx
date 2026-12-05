@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import TrackRow from './TrackRow';
 
 export default function TrackList({
@@ -8,16 +8,35 @@ export default function TrackList({
   onPlayTrack,
   onOpenOptions,
   showRanks = true,
-  allowExpand = true
+  allowExpand = true,
+  pageSize = 25,
+  resetKey = '',
+  hasMore = false,
+  isLoadingMore = false,
+  onViewMore
 }) {
-  const [showAll, setShowAll] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(pageSize);
+
+  useEffect(() => {
+    setVisibleCount(pageSize);
+  }, [resetKey, pageSize]);
 
   if (!tracks || tracks.length === 0) {
     return <p className="empty">No songs to show in this view.</p>;
   }
 
   const trackIds = tracks.map((t) => t.id);
-  const displayTracks = (allowExpand && !showAll) ? tracks.slice(0, 20) : tracks;
+  const displayTracks = allowExpand ? tracks.slice(0, visibleCount) : tracks;
+  const canShowMore = allowExpand && (visibleCount < tracks.length || hasMore);
+  const canShowLess = allowExpand && visibleCount > pageSize && tracks.length > pageSize;
+
+  const handleViewMore = () => {
+    const nextCount = visibleCount + pageSize;
+    setVisibleCount(nextCount);
+    if (nextCount > tracks.length && hasMore && onViewMore && !isLoadingMore) {
+      onViewMore();
+    }
+  };
 
   return (
     <>
@@ -35,18 +54,36 @@ export default function TrackList({
         ))}
       </div>
 
-      {allowExpand && tracks.length > 20 && (
-        <button
-          type="button"
-          className="pl-btn-secondary"
-          onClick={() => setShowAll(!showAll)}
+      {(canShowMore || canShowLess) && (
+        <div
           style={{
-            margin: '16px auto 0',
-            display: 'flex'
+            display: 'flex',
+            justifyContent: 'center',
+            gap: '10px',
+            marginTop: '16px',
+            flexWrap: 'wrap'
           }}
         >
-          {showAll ? 'Show less' : `View all ${tracks.length} songs`}
-        </button>
+          {canShowMore && (
+            <button
+              type="button"
+              className="pl-btn-secondary"
+              disabled={isLoadingMore}
+              onClick={handleViewMore}
+            >
+              {isLoadingMore ? 'Loading more...' : 'View more'}
+            </button>
+          )}
+          {canShowLess && (
+            <button
+              type="button"
+              className="pl-btn-secondary"
+              onClick={() => setVisibleCount(pageSize)}
+            >
+              Show less
+            </button>
+          )}
+        </div>
       )}
     </>
   );
